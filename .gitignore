@@ -1,0 +1,47 @@
+# Raw Telegram Scrapes & Real Message Dumps (Confidential candidate & recruiter data)
+msg.md
+mag.md
+*.msg.md
+
+# Ephemeral Agent Workspaces & Subprocess Sandboxes
+workspaces/
+.agy/
+
+# Runtime Database & Queue State
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Application Packages & Large Archive Bundles
+appliedData/*.zip
+appliedData/*.tmp
+!appliedData/.gitkeep
+
+# Secrets, Environment Files & Keys
+.env
+.env.*
+*.pem
+*.key
+*.cert
+
+# Runtime Logs & Diagnostics
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Runtime Dependencies & Virtual Environments
+node_modules/
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# Operating System & Editor Metadata
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
