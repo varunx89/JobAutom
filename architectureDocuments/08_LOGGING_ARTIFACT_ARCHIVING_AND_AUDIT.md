@@ -5,8 +5,8 @@
 The **Logging, Artifact Archiving & Audit Subsystem** guarantees the permanent, immutable preservation of proof-of-application for every job processed by JobAutom. 
 
 ### Mandatory Archival Invariants:
-1. **Single Immutable ZIP Archive**: For every application marked as `/done`, the system must assemble and compress all associated assets into a single `.zip` file stored in `/home/server/Programming/JobAutom/appliedData/`.
-2. **Atomic Manifest & Cryptographic Integrity**: Every archive must contain a digitally signed `manifest.json` detailing timestamps, operator identity, source URLs, and cryptographic SHA-256 hashes of every enclosed file.
+1. **Single Immutable ZIP Archive**: For every application marked as `COMPLETED`, the system must assemble and compress all associated assets into a single `.zip` file stored in the configured archive directory (`${JOBAUTOM_ARCHIVE_DIR}/`).
+2. **Cryptographic Manifest & Tamper Verification**: Every archive must contain an audit `manifest.json` detailing timestamps, operator identity, source URLs, and cryptographic SHA-256 hashes of every enclosed file. Digital signatures are supported as an optional deployment-configured capability.
 3. **Queue Release Precondition**: The active job record in SQLite cannot be updated to `COMPLETED`, nor can the global queue lock be released, until the archive `.zip` is verified on disk and its SHA-256 checksum matches the manifest.
 4. **Idempotent Archiving**: If the archiving process is interrupted or re-run, it will overwrite any incomplete temporary archive cleanly without generating orphaned or partially written files.
 
@@ -15,10 +15,13 @@ The **Logging, Artifact Archiving & Audit Subsystem** guarantees the permanent, 
 |                                  ARTIFACT ARCHIVING PIPELINE                                      |
 +---------------------------------------------------------------------------------------------------+
 
- [Admin Grants Approval: /done]
+ [Admin Grants Authorization: /done]
                |
                v
- [Workspace Asset Harvest] (/JobAutom/workspaces/<job_uuid>/)
+ [Execution Verification & Receipt Capture]
+               |
+               v
+ [Workspace Asset Harvest] (${JOBAUTOM_WORKSPACE_ROOT}/<job_uuid>/)
    |-- input/job_metadata.json
    |-- artifacts/JD.md (Extracted Job Description & Background)
    |-- working/resume.pdf (Final Tailored Resume)
@@ -38,7 +41,7 @@ The **Logging, Artifact Archiving & Audit Subsystem** guarantees the permanent, 
                |
                v
  [Deflate Stream Compression]
-   Target: /JobAutom/appliedData/<YYYY-MM-DD>_<Company>_<Role>_<job_id>.zip.tmp
+   Target: ${JOBAUTOM_ARCHIVE_DIR}/<YYYY-MM-DD>_<Company>_<Role>_<job_id>.zip.tmp
                |
                v
  [Integrity Verification & Atomic Rename]
@@ -54,11 +57,11 @@ The **Logging, Artifact Archiving & Audit Subsystem** guarantees the permanent, 
 
 ## 2. Archive Directory Layout & Naming Conventions
 
-All permanent archives reside inside the dedicated directory at `/home/server/Programming/JobAutom/appliedData/`.
+All permanent archives reside inside the configurable directory `${JOBAUTOM_ARCHIVE_DIR}/` (defaulting to `appliedData/` relative to project root):
 
 ### 2.1 File Naming Standard
 ```text
-appliedData/<YYYY-MM-DD>_<SanitizedCompany>_<SanitizedRole>_<ShortJobUUID>.zip
+${JOBAUTOM_ARCHIVE_DIR}/<YYYY-MM-DD>_<SanitizedCompany>_<SanitizedRole>_<ShortJobUUID>.zip
 ```
 * **Date**: ISO 8601 creation date (`2026-11-21`).
 * **Sanitized Company**: Alphanumeric string with spaces replaced by underscores (e.g. `Blinkit`).
@@ -87,6 +90,12 @@ When unzipped, every archive unpacks into a standardized, human-readable directo
 `-- logs/                            # Execution logs
     |-- session_output.log           # Full stdout & stderr of agy-cli session
     `-- event_trace.jsonl            # Chronological state transition event stream
+```
+
+### 2.3 Diagnostic Evidence Packages for Aborted Sessions
+If an application is `REJECTED`, times out, or fails fatally, diagnostic evidence is packaged separately to avoid polluting the successful application catalog:
+```text
+${JOBAUTOM_ARCHIVE_DIR}/aborted/<YYYY-MM-DD>_<Company>_<Role>_<ShortJobUUID>_evidence.zip
 ```
 
 ---
@@ -124,17 +133,18 @@ The `manifest.json` file embedded at the root of every archive provides non-repu
   "governance_and_approval": {
     "solver_chat_id": -1009876543210,
     "solver_message_id": 4821,
-    "approval_timestamp": "2026-11-21T03:51:30.000Z",
-    "approved_by_admin_id": 11223344,
-    "approved_by_admin_username": "lead_architect_admin",
+    "authorization_timestamp": "2026-11-21T03:51:30.000Z",
+    "authorized_by_admin_id": 11223344,
+    "authorized_by_admin_username": "lead_architect_admin",
     "approval_command": "/done",
-    "admin_notes": "Verified full-page screenshot. Resume looks clean."
+    "admin_notes": "Verified full-page screenshot. Resume looks clean.",
+    "submission_confirmed_at": "2026-11-21T03:52:10.000Z"
   },
   
   "execution_environment": {
-    "host_machine": "a7-server (Samsung Galaxy A7 2018)",
-    "kernel": "Linux 4.4.177-g3e5a0299-dirty aarch64",
-    "cli_version": "antigravity-cli v1.5.8 (a7instance)",
+    "host_machine_model": "${HOST_MACHINE_MODEL}",
+    "kernel": "${HOST_KERNEL_VERSION}",
+    "cli_adapter": "${AGY_LAUNCH_ADAPTER}",
     "selected_model": "inherit",
     "skills_invoked": [
       { "name": "agenticleaf", "action": "tailor_and_compile", "duration_sec": 42.1 },
@@ -159,61 +169,50 @@ The `manifest.json` file embedded at the root of every archive provides non-repu
 ## 4. Sensitive Data Masking & PII Protection
 
 To protect candidate privacy and prevent credential leakage:
-1. **Secret Scrubbing**: Before compressing logs, the archival worker passes all text through a regex scrubber that replaces known authorization tokens, PM2 cookie values, and Cloudflare tokens with `[REDACTED_SECRET]`.
-2. **Exclusion of System Temp Files**: Dotfiles, `.agy/` internal SQLite databases, socket files, and `.DS_Store` are excluded from the archive bundle.
-3. **Restricted File Permissions**: The resulting `.zip` file is written with strict POSIX permissions (`chmod 600`), readable exclusively by the `server` user.
+1. **Secret Scrubbing**: Before compressing logs, the archival worker passes all text through a regex scrubber that replaces known authorization tokens, cookie headers, and private keys with `[REDACTED_SECRET]`.
+2. **Exclusion of System Temp Files**: Dotfiles, internal CLI sqlite databases, socket files, and OS metadata files are excluded from the archive bundle.
+3. **Restricted File Permissions**: Archive files are written with POSIX permissions `chmod 600`, readable exclusively by the configured worker execution user.
 
 ---
 
 ## 5. Failure Recovery & Atomic Archiving
 
-If an error occurs while writing or compressing the archive (e.g. storage partition exhaustion or an abrupt power failure):
+If an error occurs while writing or compressing the archive (e.g. storage partition exhaustion):
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant Worker as Execution Worker
     participant Archiver as Archival Subsystem
-    participant Disk as Storage (appliedData/)
+    participant Disk as Archive Storage
     participant DB as SQLite State Store
     participant Solver as Solver Telegram Group
 
     Worker->>Archiver: Trigger Archiving for #JOB-1042
-    Archiver->>Disk: Stream archive to `appliedData/<name>.zip.tmp`
+    Archiver->>Disk: Stream archive to `${JOBAUTOM_ARCHIVE_DIR}/<name>.zip.tmp`
     
-    alt Disk Write Fails (ENOSPC or Crash)
+    alt Disk Write Fails (Storage Full)
         Disk-->>Archiver: I/O Error: Storage Exhausted
-        Archiver->>Solver: ⚠️ CRITICAL: Archival failed (Disk Full). Queue HELD.
-        Note over DB: State remains `COMPLETING`. Queue lock is NOT released.
-        Note over Worker: Workspace `workspaces/1042` is PRESERVED intact.
+        Archiver->>Solver: ⚠️ CRITICAL: Archival failed (Storage Full). Queue HELD.
+        Note over DB: State remains `ARCHIVING`. Queue lock is NOT released.
+        Note over Worker: Workspace is PRESERVED intact.
     else Archive Successfully Written
         Disk-->>Archiver: Write Complete
         Archiver->>Archiver: Compute SHA-256 Checksum of `.tmp`
         Archiver->>Disk: Atomic Rename: `.tmp` -> `.zip`
-        Archiver->>DB: UPDATE queue_jobs SET status = 'DONE', archive_sha256 = :hash
+        Archiver->>DB: UPDATE queue_jobs SET status = 'COMPLETED', archive_sha256 = :hash
         Archiver->>Worker: Signal Success
-        Worker->>Disk: Prune Ephemeral Workspace `workspaces/1042`
+        Worker->>Disk: Prune Ephemeral Workspace
         Worker->>DB: Release Global Queue Lock
     end
 ```
 
 ---
 
-## 6. Retention, Indexing & Searchable Catalog
+## 6. Retention, Indexing & Authoritative Catalog Rebuild
 
-To ensure long-term usability without unbounded disk consumption:
-1. **Searchable Master Catalog (`applied_index.json`)**: Whenever a new `.zip` is created, the archiver appends an entry to `/home/server/Programming/JobAutom/appliedData/applied_index.json`:
-   ```json
-   {
-     "job_uuid": "a1f9e83d",
-     "date": "2026-11-21",
-     "company": "Blinkit",
-     "role": "Data Analyst",
-     "archive_file": "2026-11-21_Blinkit_Data_Analyst_a1f9e83d.zip",
-     "sha256": "8f7e6d5c...",
-     "size_bytes": 1485290
-   }
-   ```
-2. **Storage Budgeting & Pruning Policy**:
-   * Storage ceiling for `appliedData/` is set to **10 GB**.
-   * When total storage exceeds 9 GB, an informational maintenance alert is dispatched to the Solver Group. Oldest archives ($>180\text{ days}$) can be offloaded via `quickshare` or backed up to remote storage before manual pruning.
+1. **Authoritative State Record**: The SQLite database (`queue.db`) is the **single authoritative source of truth** for all application records, statuses, and archive checksums.
+2. **Searchable Catalog (`applied_index.json`)**:
+   - For fast offline querying, a convenience catalog file is maintained at `${JOBAUTOM_ARCHIVE_DIR}/applied_index.json`.
+   - **Rebuild Semantic**: If `applied_index.json` is deleted, corrupted, or inconsistent with disk, it can be completely regenerated by running `jobautom catalog rebuild`, which queries `queue_jobs WHERE status = 'COMPLETED'` and verifies disk checksums.
+3. **Storage Retention**: Configurable disk ceiling. When total archive storage reaches the deployment threshold (e.g. 90% capacity), maintenance alerts notify the Solver Group to offload archives via the configured sharing adapter.

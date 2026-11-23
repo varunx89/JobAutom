@@ -126,15 +126,15 @@ The Solver Bot sends a multi-media payload consisting of a full-page photo follo
 ```
 *Inline Keyboard Buttons Attached to Telegram Message:*
 ```
-[ ✅ Approve & Submit (/done) ]   [ ❌ Reject (/rejected) ]
-[ ✏️ Request Changes (/resolve) ]  [ 🔍 Inspect Debug Log ]
+[ ✅ Authorize Submission (/done) ]   [ ❌ Reject (/rejected) ]
+[ ✏️ Request Changes (/resolve) ]     [ 🔍 Inspect Debug Log ]
 ```
 
 ---
 
 ## 4. Operator CLI Dashboard (`jobautom`)
 
-In addition to Telegram controls, system operators on the server have access to a clean command-line utility for inspection and maintenance:
+In addition to Telegram controls, system operators have access to a clean command-line utility for inspection and maintenance:
 
 ```text
 $ jobautom status
@@ -142,11 +142,11 @@ $ jobautom status
 ================================================================================
                      JOBAUTOM ENGINE STATUS: ACTIVE
 ================================================================================
-Host: a7-server | Device: Samsung Galaxy A7 (ARM64)
-System Health: CPU: 18% | RAM: 2.1 GiB Free | SoC Temp: 34.2°C | Battery: 94%
-Worker Daemon: ONLINE (PID: 28419, PM2: jobautom-worker)
-CDP Browser: CONNECTED (Port 9222, Active Tabs: 1)
-agenticleaf: READY (Port 3013, Tectonic 0.17.0 OK)
+Host Target: Configured Host Environment
+System Health: CPU: Bounded | Memory: Healthy | Telemetry: Available
+Worker Daemon: ONLINE (Supervisor: Active)
+CDP Browser: CONNECTED (Configured CDP Endpoint, Active Tabs: 1)
+agenticleaf: READY (Configured Endpoint, Compiler OK)
 --------------------------------------------------------------------------------
 QUEUE STATE: LOCKED (Active Job Running)
   • Active Job: #JOB-1042 (Blinkit - Data Analyst)
@@ -166,6 +166,7 @@ QUEUE STATE: LOCKED (Active Job Running)
 * `jobautom pause` — Sets queue to paused state; stops worker from dequeuing new jobs after active finishes.
 * `jobautom resume` — Unpauses queue; worker resumes standard FIFO dequeuing.
 * `jobautom force-unlock` — Emergency command: aborts stuck active job and releases the global queue lock.
+* `jobautom catalog rebuild` — Rebuilds `applied_index.json` from the authoritative SQLite database.
 
 ---
 
@@ -175,55 +176,64 @@ QUEUE STATE: LOCKED (Active Job Running)
 1. **Objective**: Confirm all underlying services and JobAutom daemons are operational after host reboot.
 2. **Procedure**:
    ```bash
-   # 1. Verify PM2 core services
-   pm2 status
-   # Ensure services: browser-daemon, agenticleaf, server-monitor, and jobautom-worker are 'online'
+   # 1. Verify process supervisor status (example using configured supervisor)
+   jobautom status
 
-   # 2. Verify telemetry from server-monitor
-   curl -s http://127.0.0.1:8080/api/status | jq '.system.health'
+   # 2. Verify shared browser daemon connectivity
+   curl -s "${BROWSER_CDP_ENDPOINT}/json/version"
 
    # 3. Check JobAutom queue state
-   jobautom status
+   jobautom queue
    ```
 
 ### Runbook 2: Recovering from a Stuck or Zombie Session
-1. **Symptom**: A job has been executing for $>10$ minutes without reaching a checkpoint, or the worker crashed.
+1. **Symptom**: A job has been executing for longer than the session timeout without reaching a checkpoint, or the worker crashed.
 2. **Procedure**:
    ```bash
    # 1. Inspect active session logs
    jobautom inspect active --tail 50
 
-   # 2. Terminate the stuck subprocess group cleanly
+   # 2. Terminate the stuck subprocess cleanly
    jobautom force-unlock --reason "Session timeout; manual operator intervention"
 
    # 3. Verify queue advances to next pending item
    jobautom status
    ```
 
-### Runbook 3: Managing Thermal Alerts & Hardware Cooldown
-1. **Symptom**: `server-monitor` reports SoC temperature $>60^\circ\text{C}$ on the Samsung A7 hardware.
+### Runbook 3: Managing Resource & Telemetry Alerts
+1. **Symptom**: Memory or thermal threshold alert received.
 2. **Procedure**:
    ```bash
    # 1. Pause queue temporarily to prevent starting new jobs
    jobautom pause
 
-   # 2. Check ambient device temperature and charging status
-   cat /sys/class/power_supply/battery/temp
+   # 2. Inspect host telemetry
+   jobautom status
 
-   # 3. Allow 5 minutes of passive cooldown until temp < 45°C
-   # 4. Resume queue processing
+   # 3. If thermal sensors are supported and high temp detected, allow cooldown.
+   #    If thermal sensors are unsupported, check host CPU utilization.
+   # 4. Resume queue processing once normalized
    jobautom resume
    ```
 
-### Runbook 4: Offloading Archived Packages via QuickShare
-1. **Objective**: Share or download a completed `.zip` archive without exposing host credentials.
+### Runbook 4: Database Maintenance & WAL Checkpointing
+1. **Objective**: Optimize SQLite Write-Ahead Log performance and prune aged audit logs.
 2. **Procedure**:
    ```bash
-   # 1. Locate target archive in appliedData/
-   ls -la /home/server/Programming/JobAutom/appliedData/
+   # 1. Run SQLite WAL checkpoint
+   sqlite3 "${JOBAUTOM_DATA_DIR}/queue.db" "PRAGMA wal_checkpoint(TRUNCATE);"
 
-   # 2. Upload via local QuickShare daemon (Port 8000)
-   curl -F "file=@/home/server/Programming/JobAutom/appliedData/2026-11-21_Blinkit_Data_Analyst_a1f9e83d.zip" \
-        http://127.0.0.1:8000/api/upload
-   # Returns 6-digit PIN and public URL (https://share.hellum.dev) for 10-minute secure download.
+   # 2. Rebuild search catalog if needed
+   jobautom catalog rebuild
+   ```
+
+### Runbook 5: Offloading Archived Packages via Configured Sharing Adapter
+1. **Objective**: Share or export a completed `.zip` archive.
+2. **Procedure**:
+   ```bash
+   # 1. Locate target archive
+   ls -la "${JOBAUTOM_ARCHIVE_DIR}/"
+
+   # 2. Export via configured sharing provider or secure transfer
+   jobautom archive export --job-id <job_uuid>
    ```

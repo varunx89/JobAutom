@@ -40,9 +40,12 @@ The core philosophy of this subsystem is **Deterministic Human Authority**: no i
             +--- Action A: Admin Replies `/done`
             |         |
             |         v
-            |    [Solver Bot Authorizes Submission]
+            |    [Human Authorization Granted]
+            |    Queue transitions: `PAUSED_WAITING_VERIFICATION -> SUBMITTING`
+            |    Record durable submission intent in SQLite
             |    Worker signals CLI: Click Final Submit
-            |    Capture Post-Submit Receipt (submission_receipt.png)
+            |    Verify receipt page & capture `submission_receipt.png`
+            |    Queue transitions: `SUBMITTING -> ARCHIVING`
             |    Pack Archive ZIP & Mark `COMPLETED`
             |    Release Queue Lock -> Dequeue Job #1043
             |
@@ -68,10 +71,11 @@ The core philosophy of this subsystem is **Deterministic Human Authority**: no i
 ## 2. Solver Bot & Group Configuration
 
 * **Bot Instance**: A dedicated Telegram Bot (`@JobAutomSolverBot`) distinct from the public ingestion bot.
-* **Target Chat**: A private, restricted-access Telegram Group (`SOLVER_CHAT_ID = -100XXXXXXXXXX`).
+* **Target Chat**: A private, restricted-access Telegram Group (`TELEGRAM_SOLVER_CHAT_ID`).
 * **Role-Based Access Control (RBAC)**:
-  * Only users whose Telegram User IDs exist in `ADMIN_USER_IDS` configuration array can execute commands.
+  * Only users whose Telegram User IDs exist in the `ADMIN_USER_IDS` configuration array can execute commands.
   * Messages from unauthorized users in the group are ignored and logged as security warnings.
+* **Telegram Security Context**: Telegram group communication utilizes MTProto transit encryption between clients and Telegram cloud servers. It is not an end-to-end encrypted Secret Chat. System data minimization policies ensure full PII is kept strictly within the admin group.
 
 ---
 
@@ -82,10 +86,10 @@ The Solver Bot listens for three primary administrative commands issued as repli
 ### 3.1 Command Grammar & Parameter Table
 | Command | Accepted Syntax | Authorization Scope | System Reaction & State Transition |
 | :--- | :--- | :--- | :--- |
-| **Approve & Submit** | `/done`<br/>`/done #JOB-1042` | Authorized Admin | Approves form submission. Worker clicks submit button, captures confirmation receipt, builds ZIP archive in `appliedData/`, updates status to `DONE`, and unblocks queue. |
-| **Reject & Abort** | `/rejected [reason]`<br/>`/rejected #JOB-1042 Duplicate role` | Authorized Admin | Cancels application immediately. Worker terminates `agy-cli` subprocess group, records rejection audit log, updates status to `REJECTED`, and unblocks queue. |
-| **Review / Resolve** | `/resolve <correction>`<br/>`/review <guidance>` | Authorized Admin | Injects operator guidance into the active session (e.g. `/resolve Change expected salary to 12 LPA`). Agent applies corrections, takes new screenshot, and prompts again. |
-| **Inspect Details** | `/inspect`<br/>`/inspect #JOB-1042` | Authorized Admin | Emits comprehensive debug card containing raw JD text, full field mappings, memory metrics, and live session stdout tail. |
+| **Authorize Submission** | `/done`<br/>`/done #JOB-1042` | Authorized Admin | Grants permission to execute submission. Transitions to `SUBMITTING`, performs submit, verifies receipt, archives assets to `COMPLETED`, and unblocks queue. |
+| **Reject & Abort** | `/rejected [reason]`<br/>`/rejected #JOB-1042 Duplicate role` | Authorized Admin | Cancels application immediately. Worker terminates session, records rejection audit log, updates status to `REJECTED`, and unblocks queue. |
+| **Review / Resolve** | `/resolve <correction>`<br/>`/review <guidance>` | Authorized Admin | Injects operator guidance into the active session. Agent applies corrections, takes new screenshot, and re-enters verification checkpoint. |
+| **Inspect Details** | `/inspect`<br/>`/inspect #JOB-1042` | Authorized Admin | Emits comprehensive debug card containing raw JD text, full field mappings, and session stdout tail. |
 | **Force Unlock** | `/force_unlock` | Master Admin Only | Emergency command. Resets queue lock, marks stuck job as `ABORTED`, and restores queue processing. |
 
 ---
@@ -117,7 +121,7 @@ Location: Gurgaon | Salary: ₹50,000 - ₹80,000/month
 ⚠️ IRREVERSIBLE ACTION CONFIRMATION:
 Review the attached full-page screenshot carefully.
 Reply to this message with:
-  👉 /done - To approve & submit application
+  👉 /done - To grant permission to submit application
   👉 /rejected <reason> - To abort and discard
   👉 /resolve <instructions> - To modify fields
 ================================================================================
@@ -125,19 +129,24 @@ Reply to this message with:
 
 ---
 
-## 5. Command Correlation & Session Binding
+## 5. Post-Approval Submission & Uncertain Outcomes
 
-To prevent accidental approvals of the wrong application, the Solver Bot enforces strict **Message-to-Job Binding**:
+### 5.1 The Submission Verification Loop
+Approval semantics require explicit separation between permission and confirmation:
+1. Admin issues `/done`.
+2. Worker sets status to `SUBMITTING` and writes `submission_intent_at = CURRENT_TIMESTAMP`.
+3. Agent triggers final click on submission button via CDP.
+4. Agent waits for submission confirmation indicators:
+   - Confirmation text: e.g. *"Your response has been recorded"*, *"Thank you for applying"*.
+   - URL change to confirmation endpoint.
+5. If verified: Agent captures `submission_receipt.png`, sets `submission_confirmed_at = CURRENT_TIMESTAMP`, transitions to `ARCHIVING`, and builds archive.
 
-1. **Reply-To Correlation (Primary)**:
-   * When an admin replies directly to the verification card message, the bot inspects `message.reply_to_message.message_id`.
-   * The bot queries `queue_jobs WHERE solver_message_id = :reply_id`.
-   * This guarantees that even if multiple admins are conversing in the group, the command applies precisely to the targeted job.
-2. **Explicit Ticket Tagging (Fallback)**:
-   * If an admin types `/done #JOB-1042` without replying to the original card, the regex extracts the ticket number `#JOB-1042`, verifies that `#JOB-1042` is currently in state `PAUSED_WAITING_VERIFICATION`, and applies the resolution.
-3. **Ambiguity Rejection**:
-   * If an admin sends `/done` without a reply target and multiple jobs are pending or an ambiguity exists, the command is rejected:
-     > *"⚠️ Ambiguous Command: Please reply directly to the specific verification card you wish to approve."*
+### 5.2 Handling Uncertain Submission Outcomes (`SUBMISSION_UNCERTAIN`)
+If a network disconnect, browser crash, or host restart occurs during the `SUBMITTING` window:
+* **Rule**: The system **must never blindly re-click submit**, as duplicate applications may disqualify the candidate or violate ATS rate limits.
+* **Protocol**: The job transitions to state `SUBMISSION_UNCERTAIN`.
+* **Solver Alert**: An urgent notification is dispatched to the Solver Group:
+  > *"⚠️ SUBMISSION OUTCOME UNCERTAIN: A disconnect occurred while submitting #JOB-1042. Please check target form manually. Reply `/done` if confirmed submitted, or `/rejected` if submission failed."*
 
 ---
 
@@ -145,7 +154,7 @@ To prevent accidental approvals of the wrong application, the Solver Bot enforce
 
 The most critical operational invariant of the JobAutom platform is the **Queue Mutex**:
 
-$$\text{CanDequeueNextJob} \iff \left(\forall j \in \text{QueueJobs}, \text{status}(j) \notin \{\text{PREPARING}, \text{RUNNING}, \text{PAUSED\_WAITING\_VERIFICATION}, \text{AWAITING\_INPUT}, \text{COMPLETING}\}\right)$$
+$$\text{CanDequeueNextJob} \iff \left(\forall j \in \text{QueueJobs}, \text{status}(j) \notin \{\text{PREPARING}, \text{RUNNING}, \text{PAUSED\_WAITING\_VERIFICATION}, \text{AWAITING\_INPUT}, \text{SUBMITTING}, \text{SUBMISSION\_UNCERTAIN}, \text{ARCHIVING}\}\right)$$
 
 ```mermaid
 sequenceDiagram
@@ -162,17 +171,15 @@ sequenceDiagram
 
     Note over Queue: Global Queue Mutex HELD. Job #1043 WAITS in queue.
 
-    opt Time Passes (e.g. 45 minutes)
-        Queue->>Queue: Heartbeat active; Job #1043 remains QUEUED
-    end
-
     Admin->>Bot: Replies `/done`
     Bot->>Bot: Validate Admin ID & Match Job #1042
     Bot->>Worker: Dispatch Approval Token
-    Worker->>Worker: Click Submit on Google Form
-    Worker->>Worker: Capture submission_receipt.png
-    Worker->>Worker: Package appliedData/2026-11-21_Blinkit_1042.zip
-    Worker->>Queue: UPDATE status = 'DONE' (Queue Lock RELEASED)
+    Worker->>Queue: UPDATE status = 'SUBMITTING'
+    Worker->>Worker: Click Submit on Form
+    Worker->>Worker: Confirm Receipt & Capture `submission_receipt.png`
+    Worker->>Queue: UPDATE status = 'ARCHIVING'
+    Worker->>Worker: Package `${JOBAUTOM_ARCHIVE_DIR}/2026-11-21_Blinkit_1042.zip`
+    Worker->>Queue: UPDATE status = 'COMPLETED' (Queue Lock RELEASED)
 
     Queue->>Worker: Dequeue Job #1043 (Strict FIFO Next Item)
 ```
@@ -181,12 +188,10 @@ sequenceDiagram
 
 ## 7. Timeout & Escalation Policies
 
-While the queue must remain blocked to maintain deterministic order and avoid rate limits, jobs must not hang indefinitely if an admin is unavailable:
-
 | Elapsed Time | System Action & Notification Trigger |
 | :--- | :--- |
 | **0 minutes** | Verification card posted to Solver Group. Queue locked. |
-| **2 hours** | *Soft Reminder*: Bot posts a reply to the verification card: *"🔔 Reminder: #JOB-1042 (Blinkit) is waiting for approval. Queue is paused."* |
+| **2 hours** | *Soft Reminder*: Bot posts a reply to the verification card: *"🔔 Reminder: #JOB-1042 is waiting for approval. Queue is paused."* |
 | **6 hours** | *Urgent Ping*: Bot mentions `@all_admins`: *"⚠️ Action Required: #JOB-1042 has been waiting for 6 hours. Subsequent applications are delayed."* |
 | **12 hours** | *Critical Alert*: Bot emits high-priority alert with direct action buttons. |
-| **24 hours** | *Automatic Expiration*: Bot marks job as `ABORTED` with reason: `"Timeout: No admin response within 24 hours"`. Workspace is archived with partial logs, the queue lock is released, and Job $N+1$ is dequeued. |
+| **24 hours** | *Automatic Expiration*: Bot marks job as `ABORTED` with reason: `"Timeout: No admin response within 24 hours"`. Diagnostic evidence is preserved, the queue lock is released, and Job $N+1$ is dequeued. |

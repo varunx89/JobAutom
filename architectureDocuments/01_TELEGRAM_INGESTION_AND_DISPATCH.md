@@ -55,11 +55,11 @@ The **Telegram Ingestion & Dispatch Subsystem** serves as the primary ingress ga
 
 ## 2. Real-World Telegram Message Analysis (Empirical Basis)
 
-Based on an empirical audit of 300+ live messages from the target Telegram channel (`msg.md`), job postings fall into four structural categories that the parser must handle deterministically:
+During architectural design, an empirical audit of 300+ live messages from the target Telegram channel (`msg.md`) was conducted. This dataset serves as the empirical reference for parsing patterns:
 
 ### 2.1 Pattern A: Standard Single-Job Referral Alert (65% of volume)
 ```text
-<!-- Telegram message 1215 -->
+<!-- Sample Referral Alert -->
 🚨 Referral Alert 🚨
 
 Company - Staqu Technologies
@@ -76,9 +76,9 @@ Interested candidates can share their resumes at: rashi.goswami@staqu.com
 ```
 
 ### 2.2 Pattern B: Multi-Job Numbered Postings (15% of volume)
-A single message contains multiple distinct hiring positions (e.g., Messages 1439, 1440):
+A single message contains multiple distinct hiring positions:
 ```text
-<!-- Telegram message 1439 -->
+<!-- Sample Multi-Job Posting -->
 4) Company - Beroe
 Role - Data Analytics Intern (+PPO)
 Batch - 2025/2026/2027
@@ -103,21 +103,18 @@ Send your updated resume to hr@hangingpanda.com
 ```
 
 ### 2.3 Pattern C: Diverse Application Channels
-The parser must classify the destination application channel to select the appropriate downstream orchestration skill:
-1. **Google Forms**: Links matching `https://docs.google.com/forms/d/e/.../viewform` (e.g., Messages 1233, 1236, 1277, 1279, 1281). Routed to `google-forms` skill.
-2. **Direct HR Email**: Email addresses with explicit Subject line templates and CC requirements (e.g., Message 1228: "Email to shilpa.jha@marscosmetics.in, CC muskan.jain@marscosmetics.in, Subject: Applying for PR & Communications Intern").
+The parser classifies the destination application channel to select the appropriate downstream orchestration skill:
+1. **Google Forms**: Links matching `https://docs.google.com/forms/d/e/.../viewform`. Routed to `google-forms` skill.
+2. **Direct HR Email**: Email addresses with explicit Subject line templates and CC requirements.
 3. **Enterprise ATS Portals**: 
-   - Greenhouse (`https://job-boards.greenhouse.io/...`, Message 1239)
-   - Ashby (`https://jobs.ashbyhq.com/...`, Message 1438)
-   - Workday (`https://globalhr.wd5.myworkdayjobs.com/...`, Message 1240)
-   - TurboHire (`https://travclan.turbohire.co/job/publicjobs/...`, Message 1222)
-   - Internshala (`https://internshala.com/internship/detail/...`, Message 1276)
-   - Microsoft Forms (`https://forms.cloud.microsoft/pages/...`, Message 1229)
-4. **Coding Challenges / Contests**:
-   - HackerEarth (`https://www.hackerearth.com/community/challenges/...`, Message 1235)
-   - C-DOT Internship Portal (`https://paid-internship.cdot.in/`, Message 1442)
-   - InMobi Hackathon (`https://www.inmobi.com/ai-kaushal`, Message 1444)
-5. **WhatsApp / Direct Contacts**: Phone numbers or `wa.me` links (e.g., Message 1218, 1441). Flagged for human review or automated referral template.
+   - Greenhouse (`https://job-boards.greenhouse.io/...`)
+   - Ashby (`https://jobs.ashbyhq.com/...`)
+   - Workday (`https://globalhr.wd5.myworkdayjobs.com/...`)
+   - TurboHire (`https://travclan.turbohire.co/job/publicjobs/...`)
+   - Internshala (`https://internshala.com/internship/detail/...`)
+   - Microsoft Forms (`https://forms.cloud.microsoft/pages/...`)
+4. **Coding Challenges / Contests**: HackerEarth, C-DOT, InMobi challenges.
+5. **WhatsApp / Direct Contacts**: Phone numbers or `wa.me` links. Flagged for human review or automated referral template.
 
 ---
 
@@ -133,7 +130,7 @@ The user initiates an application by sending a reply to any job post message. Th
 | Element | Syntax / Example | Default Behavior / Semantics |
 | :--- | :--- | :--- |
 | **Basic Trigger** | `/applyit` | Automatically targets the job in the parent message. If multi-job, defaults to item `1` and emits selection keyboard. |
-| **Index Selector** | `/applyit 2` or `/applyit #2` | Targets the 2nd job posting inside a multi-job post (e.g., AtmousMind in Message 1439). |
+| **Index Selector** | `/applyit 2` or `/applyit #2` | Targets the 2nd job posting inside a multi-job post. |
 | **Role Selector** | `/applyit --role "Full Stack"` | Matches the posting within a multi-job message whose role title has highest fuzzy score. |
 | **Template Override** | `/applyit --template software_engineer` | Selects a specific master resume template folder instead of auto-matching from JD. |
 | **Model Selection** | `/applyit --model pro` or `flash` | Instructs `antigravity-cli` to use the specified LLM reasoning tier. Defaults to system setting. |
@@ -173,10 +170,10 @@ sequenceDiagram
     end
 
     Bot->>Parser: Parse Job Post & Disambiguate Index (2)
-    Parser-->>Bot: Canonical Job Metadata (AtmousMind Technologies, AI Engineering Intern)
+    Parser-->>Bot: Canonical Job Metadata (Company, Role, URL)
 
     opt Has Attachments (PDF / ZIP)
-        Bot->>Vault: Download file via Telegram MTProto / Bot API
+        Bot->>Vault: Download file via Telegram MTProto API
         Vault->>Vault: Validate MIME type, scan size (<25MB), compute SHA-256
         Vault-->>Bot: Staged File URI (`staging/<hash>.ext`)
     end
@@ -200,7 +197,7 @@ Job applications require candidate resumes and supporting files. The ingestion p
 
 ### 5.1 Modality 1: Default Master Profile (Zero Attachments)
 * **Trigger**: User replies `/applyit` without attaching any document.
-* **Resolution**: The system pulls the baseline resume and candidate data from `/JobAutom/config/candidate_profile.json` and selects the best-matching LaTeX template from `/JobAutom/master_resumes/`.
+* **Resolution**: The system pulls baseline candidate data from `${JOBAUTOM_CONFIG_DIR}/candidate_profile.json` and selects the best-matching template from `${JOBAUTOM_RESUMES_DIR}/`.
 
 ### 5.2 Modality 2: User-Supplied Tailored PDF
 * **Trigger**: User attaches a `.pdf` file to the `/applyit` reply message.
@@ -208,14 +205,14 @@ Job applications require candidate resumes and supporting files. The ingestion p
   * Verify MIME type `application/pdf` and PDF file header `%PDF-`.
   * Validate page count ($\le 2$ pages recommended).
   * Validate text extractability (ensure it is not a scanned, non-searchable bitmap image).
-* **Storage**: Stored at `workspaces/<job_id>/input/resume_override.pdf`. The downstream agent skips LaTeX compilation and uses this PDF directly.
+* **Storage**: Stored at `${JOBAUTOM_WORKSPACE_ROOT}/<job_id>/input/resume_override.pdf`. The downstream agent skips LaTeX compilation and uses this PDF directly.
 
 ### 5.3 Modality 3: Custom LaTeX Source Archive
 * **Trigger**: User attaches a `.zip` or `.tar.gz` archive containing `.tex`, `.cls`, and image files.
 * **Validation**:
   * Unpack archive in sandboxed memory buffer; reject archives with zip-bombs ($>50\text{MB}$ uncompressed), directory traversal paths (`../`), or executable binaries.
   * Confirm presence of `main.tex` or a single root `.tex` file.
-* **Storage**: Unpacked into `workspaces/<job_id>/input/resume_latex/` for tailoring via the `agenticleaf` skill.
+* **Storage**: Unpacked into `${JOBAUTOM_WORKSPACE_ROOT}/<job_id>/input/resume_latex/` for tailoring via the `agenticleaf` skill.
 
 ---
 
@@ -233,8 +230,8 @@ Job applications require candidate resumes and supporting files. The ingestion p
 To prevent duplicate submissions caused by multiple users triggering the same post or repeated triggers on accidental double-clicks:
 1. **Deduplication Key Formulation**:
    $$\text{DedupKey} = \text{SHA256}\left(\text{ApplicantID} \parallel \text{CanonicalURL} \parallel \text{NormalizedCompany} \parallel \text{NormalizedRole}\right)$$
-2. **Database Constraint**: An index on `(dedup_key, status)` ensures that if a record exists with status `QUEUED`, `RUNNING`, or `DONE`, subsequent triggers are rejected with an informative Telegram alert:
-   > *"⚠️ Job already tracked: This role at Blinkit was queued on Nov 21 (Ticket #JOB-1021, Status: DONE). To re-apply, use `/applyit --force`."*
+2. **Database Constraint**: An index on `(dedup_key, status)` ensures that if a record exists with status `QUEUED`, `RUNNING`, `SUBMITTING`, or `COMPLETED`, subsequent triggers are rejected with an informative Telegram alert:
+   > *"⚠️ Job already tracked: This role at Blinkit was queued on Nov 21 (Ticket #JOB-1021, Status: COMPLETED). To re-apply, use `/applyit --force`."*
 
 ### 6.3 Forwarded & Malformed Message Parsing
 * **Forwarded Messages**: If the job post was forwarded into the group from another channel, the Telegram API encapsulates the original sender and forward metadata. The parser extracts the forwarded text body while noting the original provenance channel in the audit manifest.

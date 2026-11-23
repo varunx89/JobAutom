@@ -3,13 +3,13 @@
 ## 1. Information Ingestion Architecture
 
 The JobAutom system ingests data from four distinct, potentially conflicting sources:
-1. **Raw Telegram Job Posting**: Semi-structured text, markdown, or forwards from the primary group (grounded in `msg.md`).
+1. **Raw Telegram Job Posting**: Semi-structured text, markdown, or forwards from the primary group (grounded in empirical patterns from `msg.md`).
 2. **User Reply Directives & Attachments**: Freeform text, override flags, PDF files, or LaTeX source archives.
-3. **Master Candidate Profile**: Durable, factual ground truth stored in `/JobAutom/config/candidate_profile.json`.
+3. **Master Candidate Profile**: Durable, factual ground truth stored in `${JOBAUTOM_CONFIG_DIR}/candidate_profile.json`.
 4. **Intermediate Agent Synthesis Files**:
    * `JD.md`: Synthesized, normalized job description and company background research.
-   * `Item_content.md`: Field-by-field extracted data mapped to the application target.
-   * `Remarks.md`: Role-specific customized cover remarks, project highlights, or candidate context.
+   * `Item_content.md`: Field-by-field extracted data mapped to target application fields.
+   * `Remarks.md`: Role-specific customized cover remarks, project highlights, or candidate context notes.
 
 ```
 +---------------------------------------------------------------------------------------------------+
@@ -17,7 +17,7 @@ The JobAutom system ingests data from four distinct, potentially conflicting sou
 +---------------------------------------------------------------------------------------------------+
 
  [Raw Telegram Message]           [User /applyit Reply]        [Master Candidate Profile]
- (Ground Truth from msg.md)       (Flags, Notes, Attachments)  (Factual Ground Truth)
+ (Empirical grounding: msg.md)    (Flags, Notes, Attachments)  (Factual Ground Truth)
             |                                 |                             |
             v                                 v                             v
  [Message Structure Parser]        [Directive Extractor]       [Profile Validator]
@@ -44,36 +44,36 @@ The JobAutom system ingests data from four distinct, potentially conflicting sou
 
 ---
 
-## 2. Source Precedence & Conflict Resolution Hierarchy
+## 2. Source Precedence & Factual Integrity Hierarchy
 
-When data points conflict across multiple input channels, the reconciliation engine resolves values according to a deterministic hierarchy:
+When data points conflict across multiple input channels, the reconciliation engine resolves values according to a deterministic hierarchy that separates **immutable factual credentials** from **mutable candidate preferences**:
 
 ```
 [PRECEDENCE LEVEL 1: HIGHEST] User Inline Directives (/applyit --note "...")
-       |  Overrides all defaults. Explicit candidate intent for this specific application.
+       |  Overrides preferences for this specific application (e.g. emphasize a specific project).
        v
 [PRECEDENCE LEVEL 2] Attached Source Files (Custom LaTeX zip / Tailored PDF attached to reply)
-       |  Supersedes baseline resume and master template settings.
+       |  Supersedes baseline resume template settings for this specific application.
        v
 [PRECEDENCE LEVEL 3] Role-Specific Profile Overrides (candidate_profile.json -> role_overrides)
-       |  Pre-defined specialized profiles (e.g. "Data Analyst" vs. "Full Stack Developer").
+       |  Pre-defined specialized preferences (e.g. "Data Analyst" vs. "Full Stack Developer").
        v
-[PRECEDENCE LEVEL 4: BASELINE] Master Candidate Profile (candidate_profile.json -> general)
-       |  Immutable factual history: degrees, dates, companies, legal identity, contact info.
+[PRECEDENCE LEVEL 4: IMMUTABLE BASELINE] Master Factual History (candidate_profile.json -> identity/education/experience)
+       |  Strictly immutable: legal identity, verified degrees, graduation dates, employment tenure.
        v
 [PRECEDENCE LEVEL 5: LOWEST] System Inference & LLM Extraction
-          Inferred skills or summarized points. Subordinated to all factual sources.
+          Inferred skills or summarized points. Strictly subordinated to factual credentials.
 ```
 
-### Conflict Resolution Example:
-* *Scenario*: `candidate_profile.json` states total experience is "2 years". The job posting specifies "Minimum 3 years required".
-* *Resolution Invariant*: The LLM **must never adjust the candidate's factual tenure** to match the posting. Factual integrity is non-negotiable. If the discrepancy violates a hard filter, the agent flags an `ELIGIBILITY_WARNING` in `Remarks.md` and highlights it for the human operator at the Solver checkpoint.
+### Factual Integrity Invariant:
+* *Scenario*: `candidate_profile.json` states total experience is "1.5 years". The job posting specifies "Minimum 3 years required".
+* *Resolution Rule*: The LLM **must never alter or fabricate candidate factual tenure** to match the posting. Factual integrity is absolute. If a candidate does not meet a stated requirement, the agent records an `ELIGIBILITY_NOTE` in `Remarks.md` and highlights it for the human operator at the Solver verification checkpoint.
 
 ---
 
 ## 3. Canonical JSON Schemas
 
-The platform enforces strict type safety and schema validation across all internal data transfers using JSON Schema (Draft 2020-12):
+The platform enforces strict type safety and schema validation across internal data transfers using JSON Schema (Draft 2020-12):
 
 ### 3.1 Canonical Job Posting (`job_posting.json`)
 ```json
@@ -114,11 +114,16 @@ The platform enforces strict type safety and schema validation across all intern
     },
     "application_target": {
       "type": "object",
-      "required": ["primary_uri"],
+      "description": "Destination target supporting web forms, direct email, or both",
+      "anyOf": [
+        { "required": ["web_url"] },
+        { "required": ["email_target"] }
+      ],
       "properties": {
-        "primary_uri": { "type": "string", "format": "uri" },
+        "web_url": { "type": "string", "format": "uri" },
         "email_target": {
           "type": "object",
+          "required": ["to_address"],
           "properties": {
             "to_address": { "type": "string", "format": "email" },
             "cc_addresses": { "type": "array", "items": { "type": "string", "format": "email" } },
@@ -149,10 +154,11 @@ The platform enforces strict type safety and schema validation across all intern
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "CandidateMasterProfile",
   "type": "object",
-  "required": ["identity", "contact", "education", "experience", "skills"],
+  "required": ["factual_identity", "contact", "factual_education", "factual_experience", "skills"],
   "properties": {
-    "identity": {
+    "factual_identity": {
       "type": "object",
+      "description": "Immutable legal credentials",
       "required": ["full_legal_name", "first_name", "last_name"],
       "properties": {
         "full_legal_name": { "type": "string" },
@@ -177,8 +183,9 @@ The platform enforces strict type safety and schema validation across all intern
         "portfolio_url": { "type": "string", "format": "uri" }
       }
     },
-    "education": {
+    "factual_education": {
       "type": "array",
+      "description": "Immutable academic credentials",
       "items": {
         "type": "object",
         "required": ["institution", "degree", "field_of_study", "graduation_year"],
@@ -191,8 +198,25 @@ The platform enforces strict type safety and schema validation across all intern
         }
       }
     },
-    "operational_preferences": {
+    "factual_experience": {
+      "type": "array",
+      "description": "Immutable verified employment history",
+      "items": {
+        "type": "object",
+        "required": ["company", "role", "start_date"],
+        "properties": {
+          "company": { "type": "string" },
+          "role": { "type": "string" },
+          "start_date": { "type": "string" },
+          "end_date": { "type": ["string", "null"] },
+          "is_current": { "type": "boolean" },
+          "verified_bullets": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "application_preferences": {
       "type": "object",
+      "description": "Configurable candidate preferences (mutable per role)",
       "properties": {
         "notice_period_days": { "type": "integer", "default": 0 },
         "notice_period_text": { "type": "string", "default": "Immediate (0 days)" },
@@ -209,7 +233,7 @@ The platform enforces strict type safety and schema validation across all intern
 
 ## 4. Multi-Job Disambiguation Engine (Empirical Logic)
 
-When a Telegram message contains multiple job postings (as identified in `msg.md` Messages 1439 & 1440), the ingestion parser applies a specialized segmentation algorithm:
+When a Telegram message contains multiple job postings, the ingestion parser applies a specialized segmentation algorithm:
 
 ### 4.1 Boundary Detection Rules
 1. **Primary Numbered Delimiter**: Regex `/(?:^|\n)\s*(\d+)\)\s+Company\s*-\s*([^\n]+)/gmi`
