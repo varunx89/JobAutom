@@ -41,12 +41,11 @@ The core philosophy of this subsystem is **Deterministic Human Authority**: no i
             |         |
             |         v
             |    [Human Authorization Granted]
-            |    Queue transitions: `PAUSED_WAITING_VERIFICATION -> SUBMITTING`
+            |    Queue transitions: `PAUSED_WAITING_VERIFICATION -> COMPLETING` (upon confirmed submission)
             |    Record durable submission intent in SQLite
             |    Worker signals CLI: Click Final Submit
             |    Verify receipt page & capture `submission_receipt.png`
-            |    Queue transitions: `SUBMITTING -> ARCHIVING`
-            |    Pack Archive ZIP & Mark `COMPLETED`
+            |    Pack Archive ZIP & Mark `DONE`
             |    Release Queue Lock -> Dequeue Job #1043
             |
             +--- Action B: Admin Replies `/rejected [reason]`
@@ -86,7 +85,7 @@ The Solver Bot listens for three primary administrative commands issued as repli
 ### 3.1 Command Grammar & Parameter Table
 | Command | Accepted Syntax | Authorization Scope | System Reaction & State Transition |
 | :--- | :--- | :--- | :--- |
-| **Authorize Submission** | `/done`<br/>`/done #JOB-1042` | Authorized Admin | Grants permission to execute submission. Transitions to `SUBMITTING`, performs submit, verifies receipt, archives assets to `COMPLETED`, and unblocks queue. |
+| **Authorize Submission** | `/done`<br/>`/done #JOB-1042` | Authorized Admin | Grants permission to execute submission. Performs submit, verifies receipt, archives assets to `DONE`, and unblocks queue. |
 | **Reject & Abort** | `/rejected [reason]`<br/>`/rejected #JOB-1042 Duplicate role` | Authorized Admin | Cancels application immediately. Worker terminates session, records rejection audit log, updates status to `REJECTED`, and unblocks queue. |
 | **Review / Resolve** | `/resolve <correction>`<br/>`/review <guidance>` | Authorized Admin | Injects operator guidance into the active session. Agent applies corrections, takes new screenshot, and re-enters verification checkpoint. |
 | **Inspect Details** | `/inspect`<br/>`/inspect #JOB-1042` | Authorized Admin | Emits comprehensive debug card containing raw JD text, full field mappings, and session stdout tail. |
@@ -139,10 +138,10 @@ Approval semantics require explicit separation between permission and confirmati
 4. Agent waits for submission confirmation indicators:
    - Confirmation text: e.g. *"Your response has been recorded"*, *"Thank you for applying"*.
    - URL change to confirmation endpoint.
-5. If verified: Agent captures `submission_receipt.png`, sets `submission_confirmed_at = CURRENT_TIMESTAMP`, transitions to `ARCHIVING`, and builds archive.
+5. If verified: Agent captures `submission_receipt.png`, sets `submission_confirmed_at = CURRENT_TIMESTAMP`, transitions to `COMPLETING`, and builds archive.
 
 ### 5.2 Handling Uncertain Submission Outcomes (`SUBMISSION_UNCERTAIN`)
-If a network disconnect, browser crash, or host restart occurs during the `SUBMITTING` window:
+If a network disconnect, browser crash, or host restart occurs during the submit window:
 * **Rule**: The system **must never blindly re-click submit**, as duplicate applications may disqualify the candidate or violate ATS rate limits.
 * **Protocol**: The job transitions to state `SUBMISSION_UNCERTAIN`.
 * **Solver Alert**: An urgent notification is dispatched to the Solver Group:
@@ -154,7 +153,7 @@ If a network disconnect, browser crash, or host restart occurs during the `SUBMI
 
 The most critical operational invariant of the JobAutom platform is the **Queue Mutex**:
 
-$$\text{CanDequeueNextJob} \iff \left(\forall j \in \text{QueueJobs}, \text{status}(j) \notin \{\text{PREPARING}, \text{RUNNING}, \text{PAUSED\_WAITING\_VERIFICATION}, \text{AWAITING\_INPUT}, \text{SUBMITTING}, \text{SUBMISSION\_UNCERTAIN}, \text{ARCHIVING}\}\right)$$
+$$\text{CanDequeueNextJob} \iff \left(\forall j \in \text{QueueJobs}, \text{status}(j) \notin \{\text{PREPARING}, \text{RUNNING}, \text{PAUSED\_WAITING\_VERIFICATION}, \text{AWAITING\_INPUT}, \text{SUBMISSION\_UNCERTAIN}, \text{COMPLETING}\}\right)$$
 
 ```mermaid
 sequenceDiagram
@@ -174,12 +173,11 @@ sequenceDiagram
     Admin->>Bot: Replies `/done`
     Bot->>Bot: Validate Admin ID & Match Job #1042
     Bot->>Worker: Dispatch Approval Token
-    Worker->>Queue: UPDATE status = 'SUBMITTING'
     Worker->>Worker: Click Submit on Form
     Worker->>Worker: Confirm Receipt & Capture `submission_receipt.png`
-    Worker->>Queue: UPDATE status = 'ARCHIVING'
+    Worker->>Queue: UPDATE status = 'COMPLETING'
     Worker->>Worker: Package `${JOBAUTOM_ARCHIVE_DIR}/2026-11-21_Blinkit_1042.zip`
-    Worker->>Queue: UPDATE status = 'COMPLETED' (Queue Lock RELEASED)
+    Worker->>Queue: UPDATE status = 'DONE' (Queue Lock RELEASED)
 
     Queue->>Worker: Dequeue Job #1043 (Strict FIFO Next Item)
 ```

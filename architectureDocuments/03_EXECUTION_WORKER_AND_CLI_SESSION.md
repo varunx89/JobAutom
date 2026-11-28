@@ -188,7 +188,7 @@ The Execution Worker intercepts `stdout` and `stderr` streams in real time. It u
           |        -> 4. Dispatch verification card to Solver Telegram Group
           |
           +---> Pattern: `\[\[JOB_COMPLETED_SUCCESSFULLY\]\]`
-          |        -> 1. Set SQLite state: `ARCHIVING`
+          |        -> 1. Set SQLite state: `COMPLETING`
           |        -> 2. Trigger Archival Subsystem
           |
           +---> Pattern: `\[\[FATAL_ERROR: (.*)\]\]`

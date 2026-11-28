@@ -1,0 +1,48 @@
+{
+  "paths": {
+    "jobautomRoot": ".",
+    "dataDir": "./data",
+    "workspaceRoot": "./workspaces",
+    "archiveDir": "./appliedData",
+    "resumesDir": "./master_resumes",
+    "configDir": "./config",
+    "databasePath": "./data/queue.db"
+  },
+  "telegram": {
+    "ingestionBotToken": "YOUR_TELEGRAM_INGESTION_BOT_TOKEN_FROM_BOTFATHER",
+    "solverBotToken": "YOUR_TELEGRAM_SOLVER_BOT_TOKEN_FROM_BOTFATHER",
+    "primaryChatId": -1001234567890,
+    "solverChatId": -1009876543210,
+    "adminUserIds": [123456789, 987654321]
+  },
+  "agy": {
+    "executablePath": "agy",
+    "launchAdapter": "subprocess",
+    "defaultModel": "inherit",
+    "sessionTimeoutSec": 600,
+    "extraFlags": []
+  },
+  "skills": {
+    "agenticleafEndpoint": "http://127.0.0.1:3013",
+    "browserCdpEndpoint": "http://127.0.0.1:9222",
+    "compilerBinPath": "tectonic",
+    "maxRepairCycles": 2,
+    "gformsInjectionDefenseLevel": "strict"
+  },
+  "telemetry": {
+    "provider": "os_module",
+    "endpointUrl": null,
+    "minFreeRamMb": 512,
+    "maxWorkerRssMb": 1024,
+    "maxSocTempCelsius": 75,
+    "sensorsSupported": false
+  },
+  "queue": {
+    "workerInstanceId": "worker-primary-node",
+    "leaseDurationSec": 900,
+    "heartbeatIntervalSec": 15,
+    "maxRetries": 2,
+    "maxPendingQueueSize": 100,
+    "staleLeaseThresholdSec": 900
+  }
+}

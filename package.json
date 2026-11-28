@@ -1,0 +1,27 @@
+{
+  "name": "jobautom",
+  "version": "1.0.0",
+  "description": "Automated Job Application Platform with Telegram Integration, Strict FIFO Queueing, and Local Agentic Reasoning",
+  "type": "module",
+  "bin": {
+    "jobautom": "./bin/jobautom"
+  },
+  "scripts": {
+    "start": "node --experimental-strip-types src/index.ts",
+    "worker": "node --experimental-strip-types src/worker/workerDaemon.ts",
+    "test": "node --experimental-strip-types --test tests/unit/*.test.ts tests/integration/*.test.ts tests/e2e/*.test.ts",
+    "cli": "node --experimental-strip-types src/cli/index.ts"
+  },
+  "keywords": [
+    "job-automation",
+    "telegram-bot",
+    "antigravity-cli",
+    "fifo-queue",
+    "hitl"
+  ],
+  "author": "JobAutom Team",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

@@ -47,13 +47,15 @@ During the audit, ten critical technical defects and ambiguities were resolved:
 ### 3.1 Canonical State Machine & State Nomenclature
 * **Original Issue**: `DONE` and `COMPLETED` were used interchangeably across documents, creating ambiguity around queue release and finality.
 * **Resolution**: Standardized on a canonical queue state machine:
-  * Active/Transitional: `QUEUED`, `PREPARING`, `RUNNING`, `PAUSED_WAITING_VERIFICATION`, `AWAITING_INPUT`, `SUBMITTING`, `ARCHIVING`.
-  * Terminal: `COMPLETED` (Terminal Success), `REJECTED` (Terminal Human Rejection), `ABORTED` (Terminal Aborted/Cancelled).
-  * Emergency Review: `SUBMISSION_UNCERTAIN`.
+  * Active/Transitional: `QUEUED`, `PREPARING`, `RUNNING`, `PAUSED_WAITING_VERIFICATION`, `AWAITING_INPUT`, `COMPLETING`.
+  * Terminal: `DONE` (Terminal Success — submission confirmed & archive verified), `REJECTED` (Terminal Human Rejection), `ABORTED` (Terminal Aborted/Cancelled).
+  * Retry / Bounded Fault: `FAILED_RETRYABLE` (Eligible for retry with exponential backoff).
+  * Emergency Review / Crash Recovery: `SUBMISSION_UNCERTAIN` (Crash/disconnect during irreversible submission).
+  * Invariant: `COMPLETED` is completely replaced by `DONE` across all schemas, APIs, events, and tests.
 
 ### 3.2 Human Approval Semantics (`/done`)
 * **Original Issue**: `/done` was occasionally described as if the application was already submitted and finished upon command issuance.
-* **Resolution**: Clarified that `/done` is **human authorization** granting the worker permission to attempt the irreversible submission. The worker then transitions to `SUBMITTING`, executes the submit action, validates the confirmation page/receipt, captures `submission_receipt.png`, and transitions to `ARCHIVING -> COMPLETED`.
+* **Resolution**: Clarified that `/done` is **human authorization** granting the worker permission to attempt the irreversible submission. The worker then executes the submit action, validates the confirmation page/receipt, captures `submission_receipt.png`, and transitions to `COMPLETING -> DONE`.
 
 ### 3.3 Uncertain External Submission Recovery (`SUBMISSION_UNCERTAIN`)
 * **Original Issue**: A crash during or immediately following a submission click could cause the supervisor to restart the job and blindly re-submit, potentially double-applying or violating ATS anti-spam filters.

@@ -230,8 +230,8 @@ Job applications require candidate resumes and supporting files. The ingestion p
 To prevent duplicate submissions caused by multiple users triggering the same post or repeated triggers on accidental double-clicks:
 1. **Deduplication Key Formulation**:
    $$\text{DedupKey} = \text{SHA256}\left(\text{ApplicantID} \parallel \text{CanonicalURL} \parallel \text{NormalizedCompany} \parallel \text{NormalizedRole}\right)$$
-2. **Database Constraint**: An index on `(dedup_key, status)` ensures that if a record exists with status `QUEUED`, `RUNNING`, `SUBMITTING`, or `COMPLETED`, subsequent triggers are rejected with an informative Telegram alert:
-   > *"⚠️ Job already tracked: This role at Blinkit was queued on Nov 21 (Ticket #JOB-1021, Status: COMPLETED). To re-apply, use `/applyit --force`."*
+2. **Database Constraint**: An index on `(dedup_key, status)` ensures that if a record exists with status `QUEUED`, `RUNNING`, `PAUSED_WAITING_VERIFICATION`, `COMPLETING`, or `DONE`, subsequent triggers are rejected with an informative Telegram alert:
+   > *"⚠️ Job already tracked: This role at Blinkit was queued on Nov 21 (Ticket #JOB-1021, Status: DONE). To re-apply, use `/applyit --force`."*
 
 ### 6.3 Forwarded & Malformed Message Parsing
 * **Forwarded Messages**: If the job post was forwarded into the group from another channel, the Telegram API encapsulates the original sender and forward metadata. The parser extracts the forwarded text body while noting the original provenance channel in the audit manifest.

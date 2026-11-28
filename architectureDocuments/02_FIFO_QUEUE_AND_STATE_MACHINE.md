@@ -6,7 +6,7 @@ The JobAutom queue architecture guarantees **Strict Sequential First-In, First-O
 
 ### Non-Negotiable System Invariants:
 1. **Monolithic Head-of-Line Execution**: Only the single job currently at the head of the active queue may hold execution resources or mutate external application state.
-2. **Absolute Block-on-Wait**: If the active job enters a human verification gate (`PAUSED_WAITING_VERIFICATION`), requires missing information (`AWAITING_INPUT`), or is executing an irreversible submission (`SUBMITTING`), **the queue remains locked**. Job $N+1$ is never dequeued until Job $N$ reaches a definitive terminal state (`COMPLETED`, `REJECTED`, or `ABORTED`).
+2. **Absolute Block-on-Wait**: If the active job enters a human verification gate (`PAUSED_WAITING_VERIFICATION`), requires missing information (`AWAITING_INPUT`), or is finalizing submission (`COMPLETING`), **the queue remains locked**. Job $N+1$ is never dequeued until Job $N$ reaches a definitive terminal state (`DONE`, `REJECTED`, or `ABORTED`).
 3. **Crash Consistency & Durable Recovery**: All state transitions occur within atomic ACID database transactions. If the host machine reboots or crashes, the queue supervisor reconstructs the exact state of Job $N$ and resumes it without data loss or duplicate submission.
 
 ---
@@ -38,7 +38,7 @@ PRAGMA foreign_keys = ON;
  |   +----------+-------------+-----------------------------+-------------------+   |
  |   | queue_id | job_uuid    | status                      | lease_expires_at  |   |
  |   +----------+-------------+-----------------------------+-------------------+   |
- |   | 1041     | a1b2-c3d4   | COMPLETED (Terminal)        | NULL              |   |
+ |   | 1041     | a1b2-c3d4   | DONE (Terminal)             | NULL              |   |
  |   | 1042     | e5f6-7890   | RUNNING (Leased)            | 2026-11-21 03:45  |   |
  |   | 1043     | 1234-abcd   | QUEUED (Waiting in FIFO)    | NULL              |   |
  |   | 1044     | 5678-ef01   | QUEUED (Waiting in FIFO)    | NULL              |   |
@@ -84,13 +84,12 @@ CREATE TABLE IF NOT EXISTS queue_jobs (
         'RUNNING',
         'PAUSED_WAITING_VERIFICATION',
         'AWAITING_INPUT',
-        'SUBMITTING',
-        'SUBMISSION_UNCERTAIN',
-        'ARCHIVING',
-        'COMPLETED',
+        'COMPLETING',
+        'DONE',
         'REJECTED',
         'FAILED_RETRYABLE',
-        'ABORTED'
+        'ABORTED',
+        'SUBMISSION_UNCERTAIN'
     )),
     
     -- Concurrency & Worker Lease
@@ -151,23 +150,21 @@ stateDiagram-v2
     AWAITING_INPUT --> RUNNING: Admin supplies input via /resolve
     AWAITING_INPUT --> ABORTED: Admin cancels via /rejected
 
-    PAUSED_WAITING_VERIFICATION --> SUBMITTING: Admin authorizes via /done
+    PAUSED_WAITING_VERIFICATION --> COMPLETING: Admin authorizes via /done & submission confirmed
+    PAUSED_WAITING_VERIFICATION --> SUBMISSION_UNCERTAIN: Crash/disconnect during submit
     PAUSED_WAITING_VERIFICATION --> RUNNING: Admin requests adjustments (/resolve)
     PAUSED_WAITING_VERIFICATION --> REJECTED: Admin rejects via /rejected
 
-    SUBMITTING --> ARCHIVING: Submission confirmed via receipt screenshot
-    SUBMITTING --> SUBMISSION_UNCERTAIN: Crash or network drop during submit
-
-    SUBMISSION_UNCERTAIN --> ARCHIVING: Admin verifies manual submission (/done)
+    SUBMISSION_UNCERTAIN --> COMPLETING: Admin verifies manual submission (/done)
     SUBMISSION_UNCERTAIN --> ABORTED: Admin confirms submission failed (/rejected)
 
-    ARCHIVING --> COMPLETED: Archive ZIP verified in appliedData/
-    ARCHIVING --> ABORTED: Archival integrity failure
+    COMPLETING --> DONE: Archive ZIP verified in appliedData/
+    COMPLETING --> ABORTED: Archival integrity failure
 
     FAILED_RETRYABLE --> QUEUED: Exponential backoff elapsed
     FAILED_RETRYABLE --> ABORTED: Max retries exceeded (retry_count >= 2)
 
-    COMPLETED --> [*]: Queue lock released; Next job dequeued
+    DONE --> [*]: Queue lock released; Next job dequeued
     REJECTED --> [*]: Queue lock released; Next job dequeued
     ABORTED --> [*]: Queue lock released; Next job dequeued
 ```
@@ -181,12 +178,11 @@ stateDiagram-v2
 | `QUEUED` | `PREPARING`, `ABORTED` | Worker pulls next item via FIFO order, or user issues `/cancel`. | Waiting in FIFO queue. |
 | `PREPARING` | `RUNNING`, `FAILED_RETRYABLE` | Workspace created, assets copied, CLI launch command validated. | **Queue Locked**. Active item leased. |
 | `RUNNING` | `PAUSED_WAITING_VERIFICATION`, `AWAITING_INPUT`, `FAILED_RETRYABLE`, `ABORTED` | CLI agent executing; tailoring resume; filling form. | **Queue Locked**. Active item executing. |
-| `PAUSED_WAITING_VERIFICATION` | `SUBMITTING`, `RUNNING`, `REJECTED` | Screenshot sent to Solver Group; awaiting `/done`, `/resolve`, or `/rejected`. | **Queue Locked**. No dequeue permitted. |
+| `PAUSED_WAITING_VERIFICATION` | `COMPLETING`, `RUNNING`, `REJECTED`, `SUBMISSION_UNCERTAIN` | Screenshot sent to Solver Group; awaiting `/done`, `/resolve`, or `/rejected`. | **Queue Locked**. No dequeue permitted. |
 | `AWAITING_INPUT` | `RUNNING`, `ABORTED` | Agent encountered ambiguity (e.g., salary expectations); awaiting admin answer. | **Queue Locked**. No dequeue permitted. |
-| `SUBMITTING` | `ARCHIVING`, `SUBMISSION_UNCERTAIN` | Admin issued `/done`. Submitting form and capturing receipt. | **Queue Locked**. Executing submission. |
-| `SUBMISSION_UNCERTAIN` | `ARCHIVING`, `ABORTED` | Crash/timeout during submit action. Awaiting manual admin reconciliation. | **Queue Locked**. Emergency review. |
-| `ARCHIVING` | `COMPLETED`, `ABORTED` | Submission confirmed. Packaging immutable ZIP archive with checksums. | **Queue Locked**. Finalizing artifacts. |
-| `COMPLETED` | *Terminal State* | ZIP validated with SHA-256 in archive storage. Telegram notification emitted. | **Queue Unlocked**. Worker dequeues next item. |
+| `SUBMISSION_UNCERTAIN` | `COMPLETING`, `ABORTED` | Crash/timeout during submit action. Awaiting manual admin reconciliation. | **Queue Locked**. Emergency review. |
+| `COMPLETING` | `DONE`, `ABORTED` | Submission confirmed. Packaging immutable ZIP archive with checksums. | **Queue Locked**. Finalizing artifacts. |
+| `DONE` | *Terminal State* | ZIP validated with SHA-256 in archive storage. Telegram notification emitted. | **Queue Unlocked**. Worker dequeues next item. |
 | `REJECTED` | *Terminal State* | Admin rejected application via `/rejected`. Ephemeral workspace cleaned. | **Queue Unlocked**. Worker dequeues next item. |
 | `ABORTED` | *Terminal State* | Fatal error, CAPTCHA block, or max retries exhausted. Error logged. | **Queue Unlocked**. Worker dequeues next item. |
 
@@ -202,7 +198,7 @@ BEGIN IMMEDIATE TRANSACTION;
 
 -- 1. Verify no job is currently executing, submitting, or awaiting human resolution
 SELECT COUNT(*) FROM queue_jobs 
-WHERE status IN ('PREPARING', 'RUNNING', 'PAUSED_WAITING_VERIFICATION', 'AWAITING_INPUT', 'SUBMITTING', 'SUBMISSION_UNCERTAIN', 'ARCHIVING');
+WHERE status IN ('PREPARING', 'RUNNING', 'PAUSED_WAITING_VERIFICATION', 'AWAITING_INPUT', 'SUBMISSION_UNCERTAIN', 'COMPLETING');
 
 -- If count > 0: ROLLBACK; DO NOT DEQUEUE.
 

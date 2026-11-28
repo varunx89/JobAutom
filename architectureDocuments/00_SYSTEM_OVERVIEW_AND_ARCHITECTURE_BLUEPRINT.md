@@ -208,7 +208,7 @@ STAGE 6: Human Authorization & Decision Routing
    - On `/done`: Worker confirms post-submission page, captures `submission_receipt.png`.
 
 STAGE 7: Archival, Manifesting & Queue Unblocking
-   - Worker transitions state to `ARCHIVING`.
+   - Worker transitions state to `COMPLETING`.
    - Archival engine collects:
        * `JD.md` (normalized job description + research notes).
        * `resume.pdf` + LaTeX source files.
@@ -216,7 +216,7 @@ STAGE 7: Archival, Manifesting & Queue Unblocking
        * `verification_fullpage.png` + `submission_receipt.png`.
        * `manifest.json` (SHA-256 hashes, timestamps, operator ID, job metadata).
    - Generates `${JOBAUTOM_ARCHIVE_DIR}/<YYYY-MM-DD>_<Company>_<Role>_<job_id>.zip`.
-   - Marks queue item as `COMPLETED`.
+   - Marks queue item as `DONE`.
    - Cleans up ephemeral workspace files.
    - Releases queue mutex; worker advances to next queued job.
 ```
@@ -295,8 +295,8 @@ ${JOBAUTOM_ROOT}/
 
 ## 7. System Invariants & Non-Negotiable Contracts
 
-1. **Strict FIFO Invariant**: Under no circumstance may Job $N+1$ be dequeued or started while Job $N$ is in state `PREPARING`, `RUNNING`, `PAUSED_WAITING_VERIFICATION`, `AWAITING_INPUT`, `SUBMITTING`, or `ARCHIVING`. The queue lock remains held until Job $N$ reaches a terminal state (`COMPLETED`, `REJECTED`, `ABORTED`).
+1. **Strict FIFO Invariant**: Under no circumstance may Job $N+1$ be dequeued or started while Job $N$ is in state `PREPARING`, `RUNNING`, `PAUSED_WAITING_VERIFICATION`, `AWAITING_INPUT`, `SUBMISSION_UNCERTAIN`, or `COMPLETING`. The queue lock remains held until Job $N$ reaches a terminal state (`DONE`, `REJECTED`, `ABORTED`).
 2. **Single Shared Browser Daemon Invariant**: Standalone browser processes must never be spawned per job. All web access must bind to the configured CDP endpoint.
 3. **Evidence-Before-Action Invariant**: No final form submission or official recruiter communication may take place without generating a verifiable proof artifact (full-page screenshot or message draft) and receiving explicit human administrator authorization.
 4. **Factual Integrity Invariant**: The system must never hallucinate, invent, or falsify candidate qualifications, employment history, degrees, or metrics. Tailoring is restricted to reweighting, emphasizing matching skills, and restructuring existing factual data.
-5. **Durable Archival Invariant**: A job is only marked as `COMPLETED` after its consolidated archive `.zip` has been written to disk in `${JOBAUTOM_ARCHIVE_DIR}/`, its SHA-256 hash verified, and its manifest recorded in the database.
+5. **Durable Archival Invariant**: A job is only marked as `DONE` after its consolidated archive `.zip` has been written to disk in `${JOBAUTOM_ARCHIVE_DIR}/`, its SHA-256 hash verified, and its manifest recorded in the database.

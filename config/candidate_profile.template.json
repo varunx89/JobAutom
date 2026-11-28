@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "factual_identity": {
+    "full_legal_name": "Candidate Full Legal Name",
+    "first_name": "First",
+    "last_name": "Last",
+    "gender": "Prefer not to say",
+    "citizenship": "Indian"
+  },
+  "contact": {
+    "primary_email": "candidate@example.com",
+    "phone_number": "+919876543210",
+    "whatsapp_number": "+919876543210",
+    "current_city": "Gurugram",
+    "state": "Haryana",
+    "country": "India",
+    "linkedin_url": "https://linkedin.com/in/candidate",
+    "github_url": "https://github.com/candidate",
+    "portfolio_url": "https://candidate.dev"
+  },
+  "factual_education": [
+    {
+      "institution": "University / Institute Name",
+      "degree": "Bachelor of Technology",
+      "field_of_study": "Computer Science and Engineering",
+      "graduation_year": 2025,
+      "cgpa_or_percentage": "8.5 / 10.0"
+    }
+  ],
+  "factual_experience": [
+    {
+      "company": "Company Name",
+      "role": "Software Engineer Intern",
+      "start_date": "2024-01-01",
+      "end_date": "2024-07-01",
+      "is_current": false,
+      "verified_bullets": [
+        "Architected distributed backend pipelines in TypeScript and Node.js.",
+        "Optimized database queries and transaction throughput by 40%."
+      ]
+    }
+  ],
+  "skills": {
+    "primary_technical": [
+      "TypeScript",
+      "JavaScript",
+      "Node.js",
+      "Python",
+      "SQL",
+      "PostgreSQL",
+      "Git",
+      "Docker"
+    ],
+    "secondary_technical": [
+      "React",
+      "TailwindCSS",
+      "Redis",
+      "Linux"
+    ],
+    "frameworks": [
+      "Express",
+      "FastAPI",
+      "Next.js"
+    ],
+    "tools": [
+      "VS Code",
+      "Postman",
+      "Chrome DevTools"
+    ]
+  },
+  "application_preferences": {
+    "notice_period_days": 0,
+    "notice_period_text": "Immediate (0 days)",
+    "willing_to_relocate": true,
+    "expected_compensation_min_inr": 50000,
+    "work_authorization": "Authorized to work in India"
+  }
+}
