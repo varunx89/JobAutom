@@ -7,29 +7,99 @@ import { DatabaseSync } from 'node:sqlite';
 import { runMigrations } from '../../src/db/migrations.ts';
 import { QueueRepository } from '../../src/db/queueRepo.ts';
 import { WorkerDaemon } from '../../src/worker/workerDaemon.ts';
+import { WorkspaceManager } from '../../src/worker/workspaceManager.ts';
 import { FakeAgyAdapter } from '../../src/adapters/cli/fakeAgyAdapter.ts';
 import { CanonicalState } from '../../src/domain/states.ts';
 import { loadConfig } from '../../src/config/env.ts';
+import type { CandidateMasterProfile } from '../../src/config/schemas.ts';
+import { TelegramBotClient, type TelegramClientTransport } from '../../src/telegram/client.ts';
+import type { InlineKeyboardMarkup, TelegramMessage } from '../../src/telegram/types.ts';
 
-test('WorkerDaemon: Lifecycle from Dequeue to Checkpoint and Approval', async () => {
+function writeTempCandidateProfile(configDir: string): CandidateMasterProfile {
+  fs.mkdirSync(configDir, { recursive: true });
+  const profile: CandidateMasterProfile = {
+    factual_identity: {
+      full_legal_name: 'Aarav Kulkarni',
+      first_name: 'Aarav',
+      last_name: 'Kulkarni',
+      citizenship: 'Indian',
+    },
+    contact: {
+      primary_email: 'aarav.test@example.invalid',
+      phone_number: '+919000000001',
+      current_city: 'Pune',
+      country: 'India',
+    },
+    factual_education: [
+      {
+        institution: 'Pune Institute of Technology',
+        degree: 'B.Tech',
+        field_of_study: 'Computer Science',
+        graduation_year: 2025,
+      },
+    ],
+    factual_experience: [
+      {
+        company: 'Kaveri Cloud Systems Pvt Ltd',
+        role: 'Backend Intern',
+        start_date: '2024-05',
+        end_date: '2024-08',
+        is_current: false,
+        verified_bullets: ['Built SQL reporting jobs'],
+      },
+    ],
+    skills: { primary_technical: ['TypeScript', 'SQL'] },
+  };
+  fs.writeFileSync(path.join(configDir, 'candidate_profile.json'), JSON.stringify(profile, null, 2));
+  return profile;
+}
+
+function createNoopBotClient(): TelegramBotClient {
+  const transport: TelegramClientTransport = {
+    async sendMessage(chatId: number, text: string, _reply?: number, _kb?: InlineKeyboardMarkup): Promise<TelegramMessage> {
+      return { message_id: 1, chat: { id: chatId, type: 'group' }, date: 1, text };
+    },
+    async editMessageText(): Promise<boolean> {
+      return true;
+    },
+    async sendPhoto(chatId: number, _photo: Buffer, caption: string): Promise<TelegramMessage> {
+      return { message_id: 2, chat: { id: chatId, type: 'group' }, date: 1, caption };
+    },
+    async downloadFile(): Promise<Buffer> {
+      return Buffer.alloc(0);
+    },
+  };
+  return new TelegramBotClient('mock_token', transport);
+}
+
+test('WorkerDaemon: Lifecycle from Dequeue to Checkpoint, Approval, Archive & Cleanup', async () => {
   const db = new DatabaseSync(':memory:');
   runMigrations(db);
 
-  const tmpWorkspace = path.join(os.tmpdir(), `jobautom-worker-test-${Date.now()}`);
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'jobautom-worker-test-'));
+  const tmpWorkspace = path.join(tmpRoot, 'workspaces');
+  const tmpArchive = path.join(tmpRoot, 'archives');
+  const tmpConfig = path.join(tmpRoot, 'config');
+  writeTempCandidateProfile(tmpConfig);
+
   const config = loadConfig({
     paths: {
       workspaceRoot: tmpWorkspace,
+      archiveDir: tmpArchive,
+      configDir: tmpConfig,
     } as any,
     agy: {
+      launchAdapter: 'fake',
       sessionTimeoutSec: 10,
+      strictSubmissionBoundary: false,
     } as any,
   });
 
   const repo = new QueueRepository(db);
   const fakeCli = new FakeAgyAdapter();
-  const worker = new WorkerDaemon(db, config, fakeCli);
+  const bot = createNoopBotClient();
+  const worker = new WorkerDaemon(db, config, fakeCli, bot, bot);
 
-  // Enqueue job
   repo.enqueue({
     jobUuid: 'uuid-worker-1',
     telegramChatId: -1001,
@@ -49,58 +119,116 @@ test('WorkerDaemon: Lifecycle from Dequeue to Checkpoint and Approval', async ()
     }),
   });
 
-  // Execute worker step
   await worker.step();
-
-  // Wait for fake agent to emit progress and reach checkpoint
   await new Promise((r) => setTimeout(r, 150));
 
-  // Check state is now PAUSED_WAITING_VERIFICATION
   const pausedJob = repo.getByUuid('uuid-worker-1');
   assert.equal(pausedJob?.status, CanonicalState.PAUSED_WAITING_VERIFICATION);
+  assert.ok(pausedJob?.checkpoint_id);
+  assert.ok(pausedJob?.approval_nonce_hash);
 
-  // Verify workspace files were staged
+  // Human-wait state must NOT be killed by active sessionTimeoutSec
+  await worker.step();
+  assert.equal(repo.getByUuid('uuid-worker-1')?.status, CanonicalState.PAUSED_WAITING_VERIFICATION);
+
   const wsPaths = path.join(tmpWorkspace, 'uuid-worker-1');
   assert.ok(fs.existsSync(path.join(wsPaths, 'input', 'job_metadata.json')));
   assert.ok(fs.existsSync(path.join(wsPaths, 'artifacts', 'verification_fullpage.png')));
   assert.ok(fs.existsSync(path.join(wsPaths, 'artifacts', 'pre_submission_summary.json')));
 
-  // Admin approves via /done
-  await worker.approveSubmission('uuid-worker-1', 999);
+  await worker.approveSubmission('uuid-worker-1', 999, { checkpointId: pausedJob!.checkpoint_id! });
+  await new Promise((r) => setTimeout(r, 100));
 
-  // Wait for agent to process approval input and emit completion
-  await new Promise((r) => setTimeout(r, 50));
+  const doneJob = repo.getByUuid('uuid-worker-1');
+  assert.equal(doneJob?.status, CanonicalState.DONE);
+  assert.ok(doneJob?.archive_path && fs.existsSync(doneJob.archive_path));
+  assert.equal(fs.existsSync(wsPaths), false);
 
-  const completingJob = repo.getByUuid('uuid-worker-1');
-  assert.equal(completingJob?.status, CanonicalState.COMPLETING);
-
-  // Verify submission receipt screenshot was written
-  assert.ok(fs.existsSync(path.join(wsPaths, 'artifacts', 'submission_receipt.png')));
-
-  // Cleanup
   await worker.stop();
-  fs.rmSync(tmpWorkspace, { recursive: true, force: true });
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
 });
 
-test('WorkerDaemon: Session Timeout Watchdog', async () => {
+test('WorkerDaemon: strictSubmissionBoundary=true Fails Closed on Unrestricted Adapter', async () => {
   const db = new DatabaseSync(':memory:');
   runMigrations(db);
 
-  const tmpWorkspace = path.join(os.tmpdir(), `jobautom-timeout-test-${Date.now()}`);
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'jobautom-strict-test-'));
+  const tmpConfig = path.join(tmpRoot, 'config');
+  writeTempCandidateProfile(tmpConfig);
+
+  const config = loadConfig({
+    paths: {
+      workspaceRoot: path.join(tmpRoot, 'workspaces'),
+      archiveDir: path.join(tmpRoot, 'archives'),
+      configDir: tmpConfig,
+    } as any,
+    agy: {
+      launchAdapter: 'fake',
+      strictSubmissionBoundary: true,
+    } as any,
+  });
+
+  const repo = new QueueRepository(db);
+  const bot = createNoopBotClient();
+  const worker = new WorkerDaemon(db, config, new FakeAgyAdapter(), bot, bot);
+
+  repo.enqueue({
+    jobUuid: 'uuid-strict-1',
+    telegramChatId: -1001,
+    telegramMessageId: 105,
+    telegramUserId: 501,
+    dedupHash: 'hash-strict-1',
+    companyName: 'StrictCo',
+    roleTitle: 'Eng',
+    channelType: 'GOOGLE_FORM',
+    canonicalPayloadJson: JSON.stringify({
+      job_uuid: 'uuid-strict-1',
+      company_name: 'StrictCo',
+      role_title: 'Eng',
+      channel_type: 'GOOGLE_FORM',
+      application_target: { web_url: 'https://docs.google.com/forms/d/e/123/viewform' },
+      provenance: { telegram_chat_id: -1001, telegram_message_id: 105, captured_at: new Date().toISOString() },
+    }),
+  });
+
+  await worker.step();
+
+  const row = repo.getByUuid('uuid-strict-1');
+  assert.equal(row?.status, CanonicalState.ABORTED);
+  assert.match(row?.error_reason ?? '', /SUBMISSION_BOUNDARY_UNENFORCED/);
+
+  await worker.stop();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+});
+
+test('WorkerDaemon: Session Timeout Watchdog Schedules QUEUED Retry (Never Strands in FAILED_RETRYABLE)', async () => {
+  const db = new DatabaseSync(':memory:');
+  runMigrations(db);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'jobautom-timeout-test-'));
+  const tmpWorkspace = path.join(tmpRoot, 'workspaces');
+  const tmpConfig = path.join(tmpRoot, 'config');
+  writeTempCandidateProfile(tmpConfig);
+
   const config = loadConfig({
     paths: {
       workspaceRoot: tmpWorkspace,
+      archiveDir: path.join(tmpRoot, 'archives'),
+      configDir: tmpConfig,
     } as any,
     agy: {
-      sessionTimeoutSec: 0.1, // 100ms timeout
+      launchAdapter: 'fake',
+      sessionTimeoutSec: 0.1,
+      strictSubmissionBoundary: false,
     } as any,
   });
 
   const repo = new QueueRepository(db);
   const fakeCli = new FakeAgyAdapter();
-  fakeCli.scenario = 'TIMEOUT_HANG'; // Session hangs
+  fakeCli.scenario = 'TIMEOUT_HANG';
+  const bot = createNoopBotClient();
 
-  const worker = new WorkerDaemon(db, config, fakeCli);
+  const worker = new WorkerDaemon(db, config, fakeCli, bot, bot);
 
   repo.enqueue({
     jobUuid: 'uuid-hang',
@@ -119,20 +247,24 @@ test('WorkerDaemon: Session Timeout Watchdog', async () => {
       application_target: { web_url: 'https://hang.example.com' },
       provenance: { telegram_chat_id: -1001, telegram_message_id: 102, captured_at: new Date().toISOString() },
     }),
+    maxRetries: 2,
   });
 
   await worker.step();
-
-  // Wait past 100ms timeout
   await new Promise((r) => setTimeout(r, 200));
-
-  // Next step triggers watchdog kill
   await worker.step();
 
   const timedOutJob = repo.getByUuid('uuid-hang');
-  assert.equal(timedOutJob?.status, CanonicalState.FAILED_RETRYABLE);
+  assert.equal(timedOutJob?.status, CanonicalState.QUEUED);
   assert.equal(timedOutJob?.retry_count, 1);
+  assert.ok(timedOutJob?.next_attempt_at);
+
+  const failedAudit = db
+    .prepare("SELECT COUNT(*) as c FROM audit_events WHERE job_uuid = ? AND to_state = 'FAILED_RETRYABLE'")
+    .get('uuid-hang') as { c: number };
+  assert.equal(failedAudit.c, 1);
 
   await worker.stop();
-  fs.rmSync(tmpWorkspace, { recursive: true, force: true });
+  new WorkspaceManager(tmpWorkspace).cleanupWorkspace('uuid-hang');
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
 });

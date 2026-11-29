@@ -1,45 +1,166 @@
+import crypto, { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import type { AppConfig } from '../config/types.ts';
-import { QueueRepository, type QueueJobRecord } from '../db/queueRepo.ts';
+import type { CanonicalJobPosting as JobPostingSchema, CandidateMasterProfile as ProfileSchema } from '../config/schemas.ts';
+import type { AppConfig as AppConfigType } from '../config/types.ts';
+import { recordAuditEvent } from '../db/auditRepo.ts';
+import { ConflictError, QueueRepository, StaleLeaseError, type QueueJobRecord } from '../db/queueRepo.ts';
+import { computeProfileFingerprint, loadCandidateProfile, verifyFactualIntegrity } from '../domain/candidate.ts';
+import { sanitizeNameForFilename } from '../domain/payload.ts';
 import { CanonicalState } from '../domain/states.ts';
-import { WorkspaceManager, type WorkspacePaths } from './workspaceManager.ts';
-import { buildSystemPrompt } from './promptBuilder.ts';
-import { EventStreamParser } from './eventStreamParser.ts';
-import type { AgySessionAdapter, AgySessionInstance } from '../adapters/cli/types.ts';
 import { SubprocessAgyAdapter } from '../adapters/cli/agyAdapter.ts';
 import { FakeAgyAdapter } from '../adapters/cli/fakeAgyAdapter.ts';
+import { getProcessTreeRssMb, isPidAlive, terminateProcessTree } from '../adapters/cli/processTree.ts';
+import type { AgySessionAdapter, AgySessionInstance, SubmissionBoundaryMode } from '../adapters/cli/types.ts';
+import { ResourceTelemetryProvider } from '../adapters/telemetry/resourceTelemetry.ts';
+import { ZipPackager, buildZipBuffer, type ArchiveResult } from '../archiver/zipPackager.ts';
+import { scrubSecrets } from '../archiver/scrubber.ts';
+import {
+  escapeHtml,
+  formatArchiveRetryAlertCard,
+  formatCompletionCard,
+  formatHumanWaitReminderCard,
+  formatProgressCard,
+  formatSolverCard,
+  formatUncertainSubmissionCard,
+  scrubCardSecrets,
+} from '../telegram/cards.ts';
 import { TelegramBotClient } from '../telegram/client.ts';
-import { formatProgressCard, formatSolverCard } from '../telegram/cards.ts';
-import type { CanonicalJobPosting, CandidateMasterProfile } from '../config/schemas.ts';
+import type { SolverWorkerBridge } from '../telegram/solverService.ts';
+import { EventStreamParser } from './eventStreamParser.ts';
+import { scanAgentOutput } from './outputScanner.ts';
+import { buildSystemPrompt } from './promptBuilder.ts';
+import { WorkspaceManager, type WorkspacePaths } from './workspaceManager.ts';
 
-export class WorkerDaemon {
+const SUBMISSION_UNCERTAIN_REMINDER_INTERVAL_MS = 2 * 60 * 60 * 1000; // 2h
+
+export interface ArchivePackager {
+  packageAndVerifyArchive(
+    job: QueueJobRecord,
+    paths: WorkspacePaths,
+    canonicalPayload: JobPostingSchema
+  ): Promise<ArchiveResult>;
+}
+
+export interface WorkerDaemonOptions {
+  primaryBotClient?: TelegramBotClient;
+  solverBotClient?: TelegramBotClient;
+  archivePackager?: ArchivePackager;
+  telemetryProvider?: ResourceTelemetryProvider;
+  candidateProfile?: ProfileSchema;
+}
+
+interface CheckpointTokenEntry {
+  submitAuthToken: string;
+  approvalNonceHash: string;
+  consumed: boolean;
+}
+
+interface ActiveSession {
+  job: QueueJobRecord;
+  leaseEpoch: number;
+  instance: AgySessionInstance;
+  paths: WorkspacePaths;
+  sessionNonce: string;
+  startTime: number;
+  submitStartTime: number | null;
+  humanWaitStartTime: number | null;
+  completionReceived: boolean;
+  submitting: boolean;
+  securityAborted: boolean;
+  progressStep: number;
+  rssWatchdogTimer?: NodeJS.Timeout;
+  closeStreams: () => void;
+}
+
+function isValidPngFile(filePath: string): boolean {
+  try {
+    if (!fs.existsSync(filePath)) return false;
+    const stat = fs.statSync(filePath);
+    if (stat.size <= 8) return false;
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const header = Buffer.alloc(8);
+      const bytesRead = fs.readSync(fd, header, 0, 8, 0);
+      if (bytesRead < 8) return false;
+      return (
+        header[0] === 0x89 &&
+        header[1] === 0x50 &&
+        header[2] === 0x4e &&
+        header[3] === 0x47 &&
+        header[4] === 0x0d &&
+        header[5] === 0x0a &&
+        header[6] === 0x1a &&
+        header[7] === 0x0a
+      );
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+function deriveProgressStep(msg: string, prevStep: number): { step: number; percent: number } {
+  const lower = msg.toLowerCase();
+  if (lower.includes('checkpoint')) return { step: 4, percent: 80 };
+  if (lower.includes('form') || lower.includes('upload') || lower.includes('browser') || lower.includes('cdp')) {
+    return { step: 3, percent: 60 };
+  }
+  if (lower.includes('resume') || lower.includes('tailor') || lower.includes('agenticleaf')) {
+    return { step: 2, percent: 40 };
+  }
+  if (lower.includes('analyz') || lower.includes('job description')) {
+    return { step: 1, percent: 20 };
+  }
+  const next = Math.min(4, Math.max(1, prevStep));
+  return { step: next, percent: next * 20 };
+}
+
+export class WorkerDaemon implements SolverWorkerBridge {
   private db: DatabaseSync;
-  private config: AppConfig;
+  private config: AppConfigType;
   private queueRepo: QueueRepository;
   private workspaceManager: WorkspaceManager;
   private cliAdapter: AgySessionAdapter;
-  private botClient: TelegramBotClient;
+  private primaryBotClient: TelegramBotClient;
+  private solverBotClient: TelegramBotClient;
+  private archivePackager: ArchivePackager;
+  private telemetryProvider: ResourceTelemetryProvider;
+
   private isRunning: boolean = false;
+  private stepping: boolean = false;
+  private bootRecovered: boolean = false;
+  private lastHeartbeatAtMs: number = 0;
   private loopInterval?: NodeJS.Timeout;
-  private activeSession?: {
-    job: QueueJobRecord;
-    instance: AgySessionInstance;
-    paths: WorkspacePaths;
-    startTime: number;
-  };
+  private reminderInterval?: NodeJS.Timeout;
+  private activeSession?: ActiveSession;
+  private candidateProfile?: ProfileSchema;
+
+  private checkpointTokens: Map<string, CheckpointTokenEntry> = new Map();
+  private bootAnnouncedJobs: Set<string> = new Set();
+  private uncertainRemindersSentAt: Map<string, number> = new Map();
 
   constructor(
     db: DatabaseSync,
-    config: AppConfig,
+    config: AppConfigType,
     cliAdapter?: AgySessionAdapter,
-    botClient?: TelegramBotClient
+    solverOrSharedBotClient?: TelegramBotClient,
+    primaryBotClientOrOptions?: TelegramBotClient | WorkerDaemonOptions,
+    maybeOptions?: WorkerDaemonOptions
   ) {
     this.db = db;
     this.config = config;
     this.queueRepo = new QueueRepository(db);
     this.workspaceManager = new WorkspaceManager(config.paths.workspaceRoot);
+
+    const isBotClient = (v: unknown): v is TelegramBotClient =>
+      Boolean(v && typeof v === 'object' && typeof (v as TelegramBotClient).editMessageText === 'function');
+
+    const explicitPrimary = isBotClient(primaryBotClientOrOptions) ? primaryBotClientOrOptions : undefined;
+    const options: WorkerDaemonOptions =
+      (!isBotClient(primaryBotClientOrOptions) ? primaryBotClientOrOptions : undefined) ?? maybeOptions ?? {};
 
     if (cliAdapter) {
       this.cliAdapter = cliAdapter;
@@ -49,7 +170,179 @@ export class WorkerDaemon {
       this.cliAdapter = new SubprocessAgyAdapter();
     }
 
-    this.botClient = botClient || new TelegramBotClient(config.telegram.solverBotToken);
+    this.solverBotClient =
+      solverOrSharedBotClient ??
+      options.solverBotClient ??
+      new TelegramBotClient(config.telegram.solverBotToken, undefined, {
+        apiBaseUrl: config.telegram.apiBaseUrl,
+      });
+
+    this.primaryBotClient =
+      explicitPrimary ??
+      options.primaryBotClient ??
+      (solverOrSharedBotClient && config.telegram.ingestionBotToken === config.telegram.solverBotToken
+        ? solverOrSharedBotClient
+        : new TelegramBotClient(config.telegram.ingestionBotToken, undefined, {
+            apiBaseUrl: config.telegram.apiBaseUrl,
+          }));
+
+    this.archivePackager =
+      options.archivePackager ?? new ZipPackager(this.db, this.config.paths.archiveDir);
+    this.telemetryProvider =
+      options.telemetryProvider ?? new ResourceTelemetryProvider(this.config.telemetry);
+    this.candidateProfile = options.candidateProfile;
+  }
+
+  private ensureProfileLoaded(): ProfileSchema {
+    if (!this.candidateProfile) {
+      this.candidateProfile = loadCandidateProfile(this.config.paths.configDir);
+    }
+    return this.candidateProfile;
+  }
+
+  /**
+   * Loads and validates the candidate profile. Fails closed if missing or invalid.
+   */
+  async loadProfile(): Promise<void> {
+    this.candidateProfile = loadCandidateProfile(this.config.paths.configDir);
+  }
+
+  private getBoundaryMode(): SubmissionBoundaryMode {
+    if (this.cliAdapter.submissionBoundaryMode) {
+      return this.cliAdapter.submissionBoundaryMode;
+    }
+    if (this.cliAdapter instanceof FakeAgyAdapter || this.config.agy.launchAdapter === 'fake') {
+      return 'unrestricted_agent';
+    }
+    return 'enforced_token';
+  }
+
+  /**
+   * Performs one-time boot recovery: reclaims crashed/stale jobs, terminates orphan PIDs,
+   * re-announces surviving PAUSED / AWAITING_INPUT / SUBMISSION_UNCERTAIN jobs to Solver,
+   * and resumes any interrupted COMPLETING archival.
+   */
+  async recoverOnBoot(): Promise<void> {
+    if (this.bootRecovered) return;
+    this.bootRecovered = true;
+
+    const recovery = this.queueRepo.reclaimStaleAndRecoverOnBoot(
+      this.config.queue.workerInstanceId,
+      0,
+      isPidAlive
+    );
+
+    for (const pid of recovery.orphanPids) {
+      await terminateProcessTree(pid, 'SIGKILL').catch(() => {});
+    }
+
+    for (const job of recovery.reclaimedJobs) {
+      await this.sendSolverMessage(
+        `🔄 <b>Boot Crash Recovery:</b> Job <code>#JOB-${escapeHtml(job.job_uuid.slice(0, 8))}</code> (${escapeHtml(scrubCardSecrets(job.company_name))} — ${escapeHtml(scrubCardSecrets(job.role_title))}) reclaimed into <code>${escapeHtml(job.status)}</code>.`
+      );
+    }
+
+    for (const job of recovery.uncertainJobs) {
+      const key = `uncertain:${job.job_uuid}`;
+      if (this.bootAnnouncedJobs.has(key)) continue;
+      this.bootAnnouncedJobs.add(key);
+      const card = formatUncertainSubmissionCard(
+        job.job_uuid,
+        job.company_name,
+        job.role_title,
+        job.error_reason ?? 'Worker restarted during submission phase'
+      );
+      await this.sendSolverCardMessage(card.text, card.keyboard);
+      this.uncertainRemindersSentAt.set(job.job_uuid, Date.now());
+    }
+
+    for (const job of recovery.resumablePaused) {
+      const key = `paused:${job.job_uuid}`;
+      if (this.bootAnnouncedJobs.has(key)) continue;
+      this.bootAnnouncedJobs.add(key);
+      await this.reannouncePausedJob(job);
+    }
+
+    for (const job of recovery.resumableAwaitingInput) {
+      const key = `awaiting:${job.job_uuid}`;
+      if (this.bootAnnouncedJobs.has(key)) continue;
+      this.bootAnnouncedJobs.add(key);
+      await this.sendSolverMessage(
+        `⏸️ <b>Recovered Awaiting Input:</b> Job <code>#JOB-${escapeHtml(job.job_uuid.slice(0, 8))}</code> (${escapeHtml(scrubCardSecrets(job.company_name))} — ${escapeHtml(scrubCardSecrets(job.role_title))}) is awaiting operator guidance. Reply with <code>/resolve #JOB-${escapeHtml(job.job_uuid.slice(0, 8))} &lt;instructions&gt;</code> or <code>/rejected</code>.`
+      );
+    }
+
+    for (const job of recovery.resumableCompleting) {
+      const paths = this.workspaceManager.getWorkspacePaths(job.job_uuid);
+      if (!fs.existsSync(paths.workspaceDir)) continue;
+      try {
+        const canonicalPayload: JobPostingSchema = JSON.parse(job.canonical_payload_json);
+        await this.archivePackager.packageAndVerifyArchive(job, paths, canonicalPayload);
+        this.workspaceManager.cleanupWorkspace(job.job_uuid);
+      } catch (err: any) {
+        const alert = formatArchiveRetryAlertCard(
+          job.job_uuid,
+          job.company_name,
+          job.role_title,
+          err?.message ?? String(err)
+        );
+        await this.sendSolverCardMessage(alert.text, alert.keyboard);
+      }
+    }
+  }
+
+  private async reannouncePausedJob(job: QueueJobRecord): Promise<void> {
+    const paths = this.workspaceManager.getWorkspacePaths(job.job_uuid);
+    let summary: Record<string, unknown> = {};
+    try {
+      if (fs.existsSync(paths.preSubmissionSummaryPath)) {
+        summary = JSON.parse(fs.readFileSync(paths.preSubmissionSummaryPath, 'utf8'));
+      }
+    } catch {
+      summary = {};
+    }
+
+    const { text, keyboard } = formatSolverCard(
+      job.job_uuid,
+      job.company_name,
+      job.role_title,
+      job.channel_type,
+      job.application_url ?? undefined,
+      summary,
+      job.checkpoint_id ?? undefined
+    );
+
+    const chatId = job.solver_chat_id ?? this.config.telegram.solverChatId;
+    if (!chatId) return;
+
+    let sentMessageId: number | null = null;
+    try {
+      if (isValidPngFile(paths.verificationScreenshotPath)) {
+        const photoBuf = fs.readFileSync(paths.verificationScreenshotPath);
+        const msg = await this.solverBotClient.sendPhoto(chatId, photoBuf, text, undefined, keyboard);
+        sentMessageId = msg?.message_id ?? null;
+      } else {
+        const msg = await this.solverBotClient.sendMessage(chatId, text, undefined, keyboard);
+        sentMessageId = msg?.message_id ?? null;
+      }
+    } catch {
+      try {
+        const msg = await this.solverBotClient.sendMessage(chatId, text, undefined, keyboard);
+        sentMessageId = msg?.message_id ?? null;
+      } catch {
+        // Best-effort
+      }
+    }
+
+    if (sentMessageId !== null) {
+      try {
+        this.db
+          .prepare('UPDATE queue_jobs SET solver_message_id = ?, solver_chat_id = ? WHERE job_uuid = ?')
+          .run(sentMessageId, chatId, job.job_uuid);
+      } catch {
+        // Best-effort
+      }
+    }
   }
 
   /**
@@ -57,18 +350,23 @@ export class WorkerDaemon {
    */
   start(pollIntervalMs: number = 2000): void {
     if (this.isRunning) return;
+    this.ensureProfileLoaded();
     this.isRunning = true;
 
-    // Run first step immediately
-    this.step().catch((err) => console.error('Worker loop step error:', err));
-
+    this.step().catch((err) => console.error('[worker] Loop step error:', err));
     this.loopInterval = setInterval(() => {
-      this.step().catch((err) => console.error('Worker loop step error:', err));
+      this.step().catch((err) => console.error('[worker] Loop step error:', err));
     }, pollIntervalMs);
+
+    this.reminderInterval = setInterval(() => {
+      this.checkHumanWaitReminders().catch((err) =>
+        console.error('[worker] Reminder check error:', err)
+      );
+    }, 60_000);
   }
 
   /**
-   * Stops the execution loop gracefully.
+   * Stops the execution loop gracefully and terminates any active subprocess tree.
    */
   async stop(): Promise<void> {
     this.isRunning = false;
@@ -76,119 +374,450 @@ export class WorkerDaemon {
       clearInterval(this.loopInterval);
       this.loopInterval = undefined;
     }
+    if (this.reminderInterval) {
+      clearInterval(this.reminderInterval);
+      this.reminderInterval = undefined;
+    }
     if (this.activeSession) {
-      await this.cliAdapter.terminateSession(this.activeSession.instance);
-      this.activeSession = undefined;
+      await this.terminateActiveSession(this.activeSession.job.job_uuid, this.activeSession.instance.pid ?? null, 'SIGTERM');
     }
   }
 
   /**
    * Single iteration of worker loop:
-   * 1. Reclaim stale leases
-   * 2. Heartbeat active job & enforce session timeout watchdog
-   * 3. Dequeue next job if no active job holds lock
+   * 1. Boot recovery (once) + continuous stale lease reclamation + orphan process kill
+   * 2. Durable 2h/6h/12h/24h human-wait escalations & SUBMISSION_UNCERTAIN reminders
+   * 3. Active session monitoring (heartbeat throttled, active-only sessionTimeoutSec, submitTimeoutSec)
+   * 4. Telemetry pre-flight check + FIFO dequeue
    */
   async step(): Promise<void> {
-    // 1. Reclaim any stale leases from previous crashed workers
-    this.queueRepo.reclaimStaleLeases();
+    if (this.stepping) return;
+    this.stepping = true;
+    try {
+      await this.recoverOnBoot();
 
-    // 2. Heartbeat & timeout check on active session
-    if (this.activeSession) {
-      const elapsed = (Date.now() - this.activeSession.startTime) / 1000;
-      this.queueRepo.heartbeat(this.activeSession.job.job_uuid, this.config.queue.workerInstanceId);
+      // Reclaim any leases that expired while running
+      const staleCandidates = this.db
+        .prepare(`
+          SELECT job_uuid, worker_pid FROM queue_jobs
+          WHERE status IN ('PREPARING', 'RUNNING', 'SUBMITTING')
+            AND lease_expires_at IS NOT NULL
+            AND lease_expires_at < datetime('now')
+        `)
+        .all() as Array<{ job_uuid: string; worker_pid: number | null }>;
 
-      if (elapsed > this.config.agy.sessionTimeoutSec) {
-        console.warn(`Session timeout (${elapsed}s > ${this.config.agy.sessionTimeoutSec}s) for job ${this.activeSession.job.job_uuid}`);
-        await this.handleSessionTimeout(this.activeSession.job);
+      if (staleCandidates.length > 0) {
+        const reclaimed = this.queueRepo.reclaimStaleLeases();
+        for (const candidate of staleCandidates) {
+          if (candidate.worker_pid) {
+            await terminateProcessTree(candidate.worker_pid, 'SIGKILL').catch(() => {});
+          }
+        }
+        for (const rJob of reclaimed) {
+          await this.sendSolverMessage(
+            `⚠️ <b>Stale Lease Reclaimed:</b> Job <code>#JOB-${escapeHtml(rJob.job_uuid.slice(0, 8))}</code> (${escapeHtml(scrubCardSecrets(rJob.company_name))}) moved to <code>${escapeHtml(rJob.status)}</code>.`
+          );
+        }
+      }
+
+      // Evaluate DB-backed human wait escalations (2h/6h/12h/24h) and SUBMISSION_UNCERTAIN reminders
+      await this.checkHumanWaitReminders();
+
+      // Monitor active session if one exists
+      if (this.activeSession) {
+        await this.monitorActiveSession();
         return;
       }
 
-      // Session is currently active
+      // Pre-flight resource telemetry gate (TC-20)
+      if (this.config.telemetry.provider !== 'disabled') {
+        const metrics = await this.telemetryProvider.getMetrics();
+        const overTemp =
+          typeof metrics.temperatureCelsius === 'number' &&
+          metrics.temperatureCelsius > this.config.telemetry.maxSocTempCelsius;
+        const lowRam = metrics.freeRamMb < this.config.telemetry.minFreeRamMb;
+        if (overTemp || lowRam) {
+          return;
+        }
+      }
+
+      // Dequeue next eligible FIFO job with worker PID recorded
+      const job = this.queueRepo.dequeueNext(
+        this.config.queue.workerInstanceId,
+        this.config.queue.leaseDurationSec,
+        process.pid
+      );
+      if (!job) return;
+
+      await this.executeJob(job);
+    } finally {
+      this.stepping = false;
+    }
+  }
+
+  private maybeSendHeartbeat(session: ActiveSession): void {
+    const intervalMs = Math.max(100, (this.config.queue.heartbeatIntervalSec ?? 15) * 1000);
+    const now = Date.now();
+    if (now - this.lastHeartbeatAtMs < intervalMs) return;
+    this.lastHeartbeatAtMs = now;
+
+    const ok = this.queueRepo.heartbeat(
+      session.job.job_uuid,
+      this.config.queue.workerInstanceId,
+      this.config.queue.leaseDurationSec,
+      session.leaseEpoch
+    );
+    if (!ok) {
+      console.warn(`[worker] Heartbeat rejected (stale lease) for job ${session.job.job_uuid}`);
+    }
+  }
+
+  private async monitorActiveSession(): Promise<void> {
+    const session = this.activeSession;
+    if (!session) return;
+    const job = session.job;
+
+    const currentJob = this.queueRepo.getByUuid(job.job_uuid);
+    if (!currentJob) {
+      await this.terminateActiveSession(job.job_uuid, session.instance.pid ?? null, 'SIGTERM');
       return;
     }
 
-    // 3. Dequeue next job if idle
-    const job = this.queueRepo.dequeueNext(this.config.queue.workerInstanceId, this.config.queue.leaseDurationSec);
-    if (!job) {
-      return; // Queue is empty, paused, or locked by another state
+    // Fencing: if another worker/admin took over lease_epoch, step down cleanly
+    if (
+      currentJob.leased_by_worker !== null &&
+      currentJob.leased_by_worker !== this.config.queue.workerInstanceId
+    ) {
+      await this.terminateActiveSession(job.job_uuid, session.instance.pid ?? null, 'SIGTERM');
+      return;
     }
 
-    await this.executeJob(job);
+    const currentState = currentJob.status as CanonicalState;
+
+    if (
+      currentState === CanonicalState.ABORTED ||
+      currentState === CanonicalState.REJECTED ||
+      currentState === CanonicalState.DONE ||
+      currentState === CanonicalState.SUBMISSION_UNCERTAIN
+    ) {
+      await this.terminateActiveSession(job.job_uuid, session.instance.pid ?? null, 'SIGTERM');
+      return;
+    }
+
+    // Human-wait states: NO active sessionTimeoutSec, NO heartbeat
+    if (
+      currentState === CanonicalState.PAUSED_WAITING_VERIFICATION ||
+      currentState === CanonicalState.AWAITING_INPUT
+    ) {
+      if (session.humanWaitStartTime === null) {
+        session.humanWaitStartTime = Date.now();
+      }
+      return;
+    }
+
+    // SUBMITTING: heartbeat + submitTimeoutSec ONLY -> SUBMISSION_UNCERTAIN on timeout
+    if (currentState === CanonicalState.SUBMITTING) {
+      this.maybeSendHeartbeat(session);
+      const intentStart =
+        session.submitStartTime ??
+        (currentJob.submission_intent_at
+          ? Date.parse(currentJob.submission_intent_at.replace(' ', 'T') + 'Z')
+          : session.startTime);
+      const submitElapsedSec = (Date.now() - intentStart) / 1000;
+      if (submitElapsedSec > this.config.agy.submitTimeoutSec) {
+        await this.handleSubmissionUncertain(
+          currentJob,
+          `Submit timeout exceeded (${Math.round(submitElapsedSec)}s > ${this.config.agy.submitTimeoutSec}s)`
+        );
+      }
+      return;
+    }
+
+    // PREPARING / RUNNING: heartbeat + active-agent sessionTimeoutSec
+    if (currentState === CanonicalState.RUNNING || currentState === CanonicalState.PREPARING) {
+      this.maybeSendHeartbeat(session);
+      const elapsedSec = (Date.now() - session.startTime) / 1000;
+      if (elapsedSec > this.config.agy.sessionTimeoutSec) {
+        await this.handleSessionTimeout(currentJob);
+        return;
+      }
+
+      if (!session.instance.isAlive && !session.completionReceived) {
+        await this.handleFatalError(currentJob, 'Subprocess exited without completion signal');
+      }
+      return;
+    }
+
+    if (currentState === CanonicalState.COMPLETING) {
+      this.maybeSendHeartbeat(session);
+      return;
+    }
+
+    await this.terminateActiveSession(job.job_uuid, session.instance.pid ?? null, 'SIGTERM');
   }
 
   /**
-   * Executes a leased job.
+   * Durable DB-backed human wait escalation checks (2h/6h/12h reminders + 24h auto-abort)
+   * and periodic SUBMISSION_UNCERTAIN reminders (which NEVER auto-abort).
    */
-  private async executeJob(job: QueueJobRecord): Promise<void> {
+  private async checkHumanWaitReminders(): Promise<void> {
+    const escalations = this.queueRepo.getPendingHumanWaitEscalations(Date.now());
+    for (const { job, dueTier } of escalations) {
+      if (dueTier === '24h') {
+        if (this.activeSession && this.activeSession.job.job_uuid === job.job_uuid) {
+          await this.terminateActiveSession(job.job_uuid, this.activeSession.instance.pid ?? null, 'SIGTERM');
+        } else if (job.worker_pid) {
+          await terminateProcessTree(job.worker_pid, 'SIGKILL').catch(() => {});
+        }
+
+        await this.archiveAbortedEvidence(job, 'Auto-aborted: human response not received within 24h');
+
+        try {
+          this.queueRepo.transition({
+            jobUuid: job.job_uuid,
+            fromStatus: job.status,
+            toStatus: CanonicalState.ABORTED,
+            actor: 'TIMEOUT',
+            reason: 'Auto-aborted: human approval/input not received within 24h',
+            patch: {
+              errorReason: '24h human wait timeout exceeded',
+              notes: 'Auto-aborted after 24h human wait escalation',
+            },
+          });
+        } catch {
+          // Concurrent admin action may have resolved it
+        }
+
+        this.workspaceManager.cleanupWorkspace(job.job_uuid);
+        const msg = formatHumanWaitReminderCard(
+          job.job_uuid,
+          job.company_name,
+          job.role_title,
+          '24h',
+          CanonicalState.ABORTED
+        );
+        await this.sendSolverMessage(msg);
+      } else {
+        const msg = formatHumanWaitReminderCard(
+          job.job_uuid,
+          job.company_name,
+          job.role_title,
+          dueTier,
+          job.status
+        );
+        await this.sendSolverMessage(msg);
+        this.queueRepo.markReminderSent(job.job_uuid, dueTier);
+      }
+    }
+
+    // Periodic reminders for SUBMISSION_UNCERTAIN (never auto-abort)
+    const uncertainRows = this.db
+      .prepare("SELECT * FROM queue_jobs WHERE status = 'SUBMISSION_UNCERTAIN'")
+      .all() as Array<Record<string, unknown>>;
+    const now = Date.now();
+    for (const row of uncertainRows) {
+      const jobUuid = String(row.job_uuid);
+      const updatedStr = String(row.status_updated_at || row.updated_at || '');
+      const statusMs = Date.parse(updatedStr.includes('T') ? updatedStr : updatedStr.replace(' ', 'T') + 'Z');
+      const lastSent = this.uncertainRemindersSentAt.get(jobUuid) ?? (Number.isFinite(statusMs) ? statusMs : now);
+      if (now - lastSent >= SUBMISSION_UNCERTAIN_REMINDER_INTERVAL_MS) {
+        this.uncertainRemindersSentAt.set(jobUuid, now);
+        const card = formatUncertainSubmissionCard(
+          jobUuid,
+          String(row.company_name ?? 'Unknown'),
+          String(row.role_title ?? 'Unknown'),
+          String(row.error_reason ?? 'Outcome uncertain — awaiting administrator confirmation')
+        );
+        await this.sendSolverCardMessage(card.text, card.keyboard);
+      }
+    }
+  }
+
+  private async archiveAbortedEvidence(job: QueueJobRecord, reason: string): Promise<string | null> {
+    const paths = this.workspaceManager.getWorkspacePaths(job.job_uuid);
+    if (!fs.existsSync(paths.workspaceDir)) {
+      return null;
+    }
+
+    const abortedDir = path.join(this.config.paths.archiveDir, 'aborted');
+    if (!fs.existsSync(abortedDir)) {
+      fs.mkdirSync(abortedDir, { recursive: true, mode: 0o700 });
+    }
+
+    const dateStr = new Date().toISOString().slice(0, 10);
+    const companySlug = sanitizeNameForFilename(job.company_name);
+    const roleSlug = sanitizeNameForFilename(job.role_title);
+    const shortUuid = job.job_uuid.slice(0, 8);
+    const evidenceName = `${dateStr}_${companySlug}_${roleSlug}_${shortUuid}_evidence.zip`;
+    const evidencePath = path.join(abortedDir, evidenceName);
+
+    const entries = new Map<string, Buffer>();
+    entries.set(
+      'abort_reason.json',
+      Buffer.from(
+        JSON.stringify(
+          {
+            job_uuid: job.job_uuid,
+            company_name: job.company_name,
+            role_title: job.role_title,
+            prior_status: job.status,
+            reason: scrubSecrets(reason),
+            recorded_at: new Date().toISOString(),
+          },
+          null,
+          2
+        ),
+        'utf8'
+      )
+    );
+
+    const addIfPresent = (entryName: string, filePath: string, scrub: boolean) => {
+      if (!fs.existsSync(filePath)) return;
+      let buf = fs.readFileSync(filePath);
+      if (scrub) {
+        buf = Buffer.from(scrubSecrets(buf.toString('utf8')), 'utf8');
+      }
+      entries.set(entryName, buf);
+    };
+
+    addIfPresent('JD.md', paths.jdMarkdownPath, false);
+    addIfPresent('input_JD.md', paths.inputJdPath, false);
+    addIfPresent('logs/agy_stdout.log', paths.stdoutLogPath, true);
+    addIfPresent('logs/agy_stderr.log', paths.stderrLogPath, true);
+    addIfPresent('logs/event_trace.jsonl', paths.eventStreamLogPath, true);
+    addIfPresent('screenshots/verification_fullpage.png', paths.verificationScreenshotPath, false);
+    addIfPresent('data/pre_submission_summary.json', paths.preSubmissionSummaryPath, false);
+
+    const zipBuf = buildZipBuffer(entries);
+    const tmpPath = `${evidencePath}.tmp`;
+    fs.writeFileSync(tmpPath, zipBuf, { mode: 0o600 });
+    fs.renameSync(tmpPath, evidencePath);
     try {
-      const canonicalPayload: CanonicalJobPosting = JSON.parse(job.canonical_payload_json);
+      fs.chmodSync(evidencePath, 0o600);
+    } catch {
+      // ignore
+    }
 
-      // Load master candidate profile (or mock default)
-      const candidateProfile: CandidateMasterProfile = {
-        factual_identity: {
-          full_legal_name: 'Varun Sharma',
-          first_name: 'Varun',
-          last_name: 'Sharma',
-          citizenship: 'Indian',
-        },
-        contact: {
-          primary_email: 'varun@example.com',
-          phone_number: '+919876543210',
-          current_city: 'Gurugram',
-          country: 'India',
-        },
-        factual_education: [
-          {
-            institution: 'Indian Institute of Technology',
-            degree: 'Bachelor of Technology',
-            field_of_study: 'Computer Science',
-            graduation_year: 2025,
-          },
-        ],
-        factual_experience: [
-          {
-            company: 'Tech Innovators',
-            role: 'Software Engineer Intern',
-            start_date: '2024-01-01',
-            end_date: '2024-07-01',
-            is_current: false,
-            verified_bullets: ['Built automated backend data ingestion pipelines in TypeScript.'],
-          },
-        ],
-        skills: {
-          primary_technical: ['TypeScript', 'Node.js', 'Python', 'SQL', 'CDP'],
-        },
-      };
+    return evidencePath;
+  }
 
-      // Provision workspace
+  private async executeJob(job: QueueJobRecord): Promise<void> {
+    const workerId = this.config.queue.workerInstanceId;
+    const leaseEpoch = job.lease_epoch;
+    let streamsClosed = false;
+    let stdoutStream: fs.WriteStream | undefined;
+    let stderrStream: fs.WriteStream | undefined;
+    let eventTraceStream: fs.WriteStream | undefined;
+
+    const closeStreams = () => {
+      if (streamsClosed) return;
+      streamsClosed = true;
+      for (const s of [stdoutStream, stderrStream, eventTraceStream]) {
+        try {
+          if (s && !s.destroyed) s.end();
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    try {
+      let profile: ProfileSchema;
+      try {
+        profile = this.ensureProfileLoaded();
+      } catch (err: any) {
+        this.queueRepo.transition({
+          jobUuid: job.job_uuid,
+          fromStatus: CanonicalState.PREPARING,
+          toStatus: CanonicalState.ABORTED,
+          actor: 'SYSTEM',
+          reason: `Candidate profile validation failed (fail closed): ${err?.message ?? err}`,
+          expectedWorkerId: workerId,
+          expectedLeaseEpoch: leaseEpoch,
+          patch: { errorReason: `Candidate profile invalid/missing: ${err?.message ?? err}` },
+        });
+        return;
+      }
+
+      // Fail-closed strict submission boundary gate (MF-C-02)
+      const boundaryMode = this.getBoundaryMode();
+      if (this.config.agy.strictSubmissionBoundary && boundaryMode === 'unrestricted_agent') {
+        const reason =
+          'SUBMISSION_BOUNDARY_UNENFORCED: strictSubmissionBoundary=true forbids unrestricted_agent adapter';
+        this.queueRepo.transition({
+          jobUuid: job.job_uuid,
+          fromStatus: CanonicalState.PREPARING,
+          toStatus: CanonicalState.ABORTED,
+          actor: 'SYSTEM',
+          reason,
+          expectedWorkerId: workerId,
+          expectedLeaseEpoch: leaseEpoch,
+          patch: {
+            errorReason: reason,
+            submissionBoundaryMode: boundaryMode,
+          },
+        });
+        await this.sendSolverMessage(
+          `⛔ <b>Submission Boundary Unenforced:</b> Job <code>#JOB-${escapeHtml(job.job_uuid.slice(0, 8))}</code> aborted (<code>${escapeHtml(boundaryMode)}</code>).`
+        );
+        return;
+      }
+
+      // Capability check before spawning subprocess (MF-C-06)
+      if (this.cliAdapter.checkCapability) {
+        const cap = await this.cliAdapter.checkCapability(this.config.agy.executablePath);
+        if (!cap.ok) {
+          this.queueRepo.recordFailureAndScheduleRetry({
+            jobUuid: job.job_uuid,
+            actor: 'SYSTEM',
+            reason: cap.reason ?? 'CLI capability check failed',
+            expectedWorkerId: workerId,
+            expectedLeaseEpoch: leaseEpoch,
+          });
+          return;
+        }
+      }
+
+      const canonicalPayload: JobPostingSchema = JSON.parse(job.canonical_payload_json);
+      const rawJobText =
+        job.raw_job_post_text && job.raw_job_post_text.trim().length > 0
+          ? job.raw_job_post_text
+          : JSON.stringify(canonicalPayload, null, 2);
+      const userInstructions = job.user_instructions_json
+        ? JSON.parse(job.user_instructions_json)
+        : { job_uuid: job.job_uuid, custom_notes: '' };
+      const stagedAttachmentPath = job.staged_attachment_path ?? undefined;
+
       const paths = this.workspaceManager.provisionWorkspace(
         job.job_uuid,
         canonicalPayload,
-        job.reply_trigger_text || '',
-        candidateProfile,
-        { job_uuid: job.job_uuid, custom_notes: job.reply_trigger_text || undefined }
+        rawJobText,
+        profile,
+        userInstructions,
+        stagedAttachmentPath,
+        this.config.paths.resumesDir
       );
 
-      // Build tailored system prompt
-      const promptContent = buildSystemPrompt(
+      const sessionNonce = randomUUID().replace(/-/g, '');
+      const systemPrompt = buildSystemPrompt(
         canonicalPayload,
-        candidateProfile,
-        { job_uuid: job.job_uuid, custom_notes: job.reply_trigger_text || undefined },
-        job.reply_trigger_text || '',
+        profile,
+        userInstructions,
+        rawJobText,
         this.config.skills.browserCdpEndpoint,
-        this.config.skills.agenticleafEndpoint
+        this.config.skills.agenticleafEndpoint,
+        sessionNonce
       );
-      fs.writeFileSync(paths.systemPromptPath, promptContent);
+      fs.writeFileSync(paths.systemPromptPath, systemPrompt, { mode: 0o600 });
 
-      // Transition to RUNNING
-      this.queueRepo.transition(job.job_uuid, CanonicalState.RUNNING, 'WORKER', null, {
-        workspaceDir: paths.workspaceDir,
-      });
-
-      // Spawn CLI session via adapter
-      const parser = new EventStreamParser();
-      const stdoutStream = fs.createWriteStream(paths.stdoutLogPath, { flags: 'a' });
-      const stderrStream = fs.createWriteStream(paths.stderrLogPath, { flags: 'a' });
+      stdoutStream = fs.createWriteStream(paths.stdoutLogPath, { flags: 'a', mode: 0o600 });
+      stderrStream = fs.createWriteStream(paths.stderrLogPath, { flags: 'a', mode: 0o600 });
+      eventTraceStream = fs.createWriteStream(paths.eventStreamLogPath, { flags: 'a', mode: 0o600 });
+      for (const s of [stdoutStream, stderrStream, eventTraceStream]) {
+        s.on('error', (streamErr) => {
+          console.error(`[worker] Log stream error for ${job.job_uuid}:`, streamErr);
+        });
+      }
 
       const instance = await this.cliAdapter.spawnSession({
         executablePath: this.config.agy.executablePath,
@@ -197,148 +826,892 @@ export class WorkerDaemon {
         promptFilePath: paths.systemPromptPath,
         sessionTimeoutSec: this.config.agy.sessionTimeoutSec,
         extraFlags: this.config.agy.extraFlags,
+        environment: {
+          JOBAUTOM_SESSION_NONCE: sessionNonce,
+          JOBAUTOM_WORKSPACE_DIR: paths.workspaceDir,
+        },
       });
 
-      this.activeSession = {
-        job,
+      const runningJob = this.queueRepo.transition({
+        jobUuid: job.job_uuid,
+        fromStatus: CanonicalState.PREPARING,
+        toStatus: CanonicalState.RUNNING,
+        actor: 'WORKER',
+        expectedWorkerId: workerId,
+        expectedLeaseEpoch: leaseEpoch,
+        reason: `Subprocess PID: ${instance.pid ?? 'unknown'}; boundary=${boundaryMode}`,
+        patch: {
+          workspaceDir: paths.workspaceDir,
+          submissionBoundaryMode: boundaryMode,
+        },
+      });
+
+      // Persist child PID in worker_pid for boot crash orphan reconciliation if real OS PID
+      if (instance.pid && Number.isInteger(instance.pid) && instance.pid > 0 && instance.pid !== process.pid) {
+        try {
+          this.db
+            .prepare('UPDATE queue_jobs SET worker_pid = ? WHERE job_uuid = ? AND lease_epoch = ?')
+            .run(instance.pid, job.job_uuid, leaseEpoch);
+        } catch {
+          // Best-effort
+        }
+      }
+
+      const parser = new EventStreamParser(sessionNonce, true);
+
+      const session: ActiveSession = {
+        job: runningJob,
+        leaseEpoch,
         instance,
         paths,
+        sessionNonce,
         startTime: Date.now(),
+        submitStartTime: null,
+        humanWaitStartTime: null,
+        completionReceived: false,
+        submitting: false,
+        securityAborted: false,
+        progressStep: 1,
+        closeStreams,
+      };
+      this.activeSession = session;
+
+      // Start child process-tree RSS watchdog (TC-19)
+      if (instance.pid && instance.pid > 0 && instance.pid !== process.pid && this.config.telemetry.maxWorkerRssMb > 0) {
+        session.rssWatchdogTimer = setInterval(() => {
+          if (!this.activeSession || this.activeSession.job.job_uuid !== job.job_uuid) return;
+          const dbRow = this.queueRepo.getByUuid(job.job_uuid);
+          if (!dbRow || (dbRow.status !== CanonicalState.RUNNING && dbRow.status !== CanonicalState.PREPARING)) {
+            return;
+          }
+          const rssMb = getProcessTreeRssMb(instance.pid!);
+          if (rssMb > this.config.telemetry.maxWorkerRssMb) {
+            if (session.rssWatchdogTimer) {
+              clearInterval(session.rssWatchdogTimer);
+              session.rssWatchdogTimer = undefined;
+            }
+            const reason = `memory_watchdog_kill: process tree RSS ${rssMb}MB exceeded cap ${this.config.telemetry.maxWorkerRssMb}MB`;
+            this.handleFatalError(session.job, reason).catch(() => {});
+          }
+        }, 400);
+        session.rssWatchdogTimer.unref?.();
+      }
+
+      // Serialize async stream event handlers so exit() waits for pending checkpoint/completed transitions
+      let eventChain: Promise<void> = Promise.resolve();
+      const enqueueEvent = (fn: () => Promise<void>) => {
+        eventChain = eventChain.then(fn).catch((err) => {
+          console.error(`[worker] Stream event handler error for ${job.job_uuid}:`, err);
+        });
       };
 
-      instance.events.on('stdout', (chunk: string) => {
-        stdoutStream.write(chunk);
-        parser.processChunk(chunk);
-      });
-
-      instance.events.on('stderr', (chunk: string) => {
-        stderrStream.write(chunk);
-      });
-
-      // Handle stream events
-      parser.on('progress', async (msg: string) => {
-        // Send in-place progress update to primary group if message id available
-        if (job.telegram_chat_id && job.telegram_message_id) {
-          const cardText = formatProgressCard(job.job_uuid, job.company_name, job.role_title, 2, 5, msg, 40);
-          await this.botClient.editMessageText(job.telegram_chat_id, job.telegram_message_id, cardText).catch(() => {});
+      const checkOutputForLeak = (text: string, source: string): boolean => {
+        if (session.securityAborted) return true;
+        const scan = scanAgentOutput(text);
+        if (scan.flagged) {
+          session.securityAborted = true;
+          enqueueEvent(() =>
+            this.handleSecurityViolation(session, `${source}: ${scan.reasons.join('; ')}`)
+          );
+          return true;
         }
+        return false;
+      };
+
+      parser.on('progress', (msg: string) => {
+        enqueueEvent(async () => {
+          if (session.securityAborted) return;
+          if (!streamsClosed) {
+            eventTraceStream?.write(JSON.stringify({ ts: new Date().toISOString(), type: 'PROGRESS', msg }) + '\n');
+          }
+          const latest = this.queueRepo.getByUuid(job.job_uuid) ?? session.job;
+          const targetChatId = latest.ticket_chat_id ?? latest.telegram_chat_id;
+          const targetMsgId = latest.ticket_message_id;
+          if (targetChatId && targetMsgId) {
+            const prog = deriveProgressStep(msg, session.progressStep);
+            session.progressStep = prog.step;
+            const cardText = formatProgressCard(
+              latest.job_uuid,
+              latest.company_name ?? 'Unknown',
+              latest.role_title ?? 'Unknown',
+              prog.step,
+              5,
+              msg,
+              prog.percent
+            );
+            await this.primaryBotClient.editMessageText(targetChatId, targetMsgId, cardText).catch(() => {});
+          }
+        });
       });
 
-      parser.on('checkpoint', async () => {
-        await this.handleCheckpoint(job, paths);
+      parser.on('awaiting_input', (reason: string) => {
+        enqueueEvent(async () => {
+          if (session.securityAborted) return;
+          if (!streamsClosed) {
+            eventTraceStream?.write(
+              JSON.stringify({ ts: new Date().toISOString(), type: 'AWAITING_INPUT', reason }) + '\n'
+            );
+          }
+          await this.handleAwaitingInput(session, reason);
+        });
       });
 
-      parser.on('fatal_error', async (reason: string) => {
-        await this.handleFatalError(job, reason);
+      parser.on('checkpoint', () => {
+        enqueueEvent(async () => {
+          if (session.securityAborted) return;
+          if (!streamsClosed) {
+            eventTraceStream?.write(JSON.stringify({ ts: new Date().toISOString(), type: 'CHECKPOINT' }) + '\n');
+          }
+          await this.handleCheckpoint(session);
+        });
+      });
+
+      parser.on('completed', () => {
+        session.completionReceived = true;
+        enqueueEvent(async () => {
+          if (session.securityAborted) return;
+          if (!streamsClosed) {
+            eventTraceStream?.write(JSON.stringify({ ts: new Date().toISOString(), type: 'COMPLETED' }) + '\n');
+          }
+          await this.handleCompleted(session);
+        });
+      });
+
+      parser.on('fatal_error', (reason: string) => {
+        enqueueEvent(async () => {
+          if (session.securityAborted) return;
+          if (!streamsClosed) {
+            eventTraceStream?.write(
+              JSON.stringify({ ts: new Date().toISOString(), type: 'FATAL_ERROR', reason }) + '\n'
+            );
+          }
+          await this.handleFatalError(session.job, reason);
+        });
+      });
+
+      instance.events.on('stdout', (chunk: Buffer | string) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+        if (!streamsClosed) stdoutStream?.write(buf);
+        const text = buf.toString('utf8');
+        if (checkOutputForLeak(text, 'stdout')) return;
+        parser.processChunk(buf);
+      });
+
+      instance.events.on('stderr', (chunk: Buffer | string) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+        if (!streamsClosed) stderrStream?.write(buf);
+        checkOutputForLeak(buf.toString('utf8'), 'stderr');
+      });
+
+      instance.events.on('exit', (code: number | null, signal: string | null) => {
+        if (session.rssWatchdogTimer) {
+          clearInterval(session.rssWatchdogTimer);
+          session.rssWatchdogTimer = undefined;
+        }
+        const remaining = parser.flush();
+        for (const ev of remaining) {
+          if (ev.type !== 'LOG' && !streamsClosed) {
+            eventTraceStream?.write(JSON.stringify({ ts: new Date().toISOString(), ...ev }) + '\n');
+          }
+        }
+        closeStreams();
+
+        enqueueEvent(async () => {
+          if (session.securityAborted) return;
+          if (!this.activeSession || this.activeSession.job.job_uuid !== job.job_uuid) return;
+
+          // Scan any log files written directly by child (e.g. leak_probe.log)
+          this.scanWorkspaceLogsForLeaks(session);
+          if (session.securityAborted) return;
+
+          const latest = this.queueRepo.getByUuid(job.job_uuid);
+          if (!latest) {
+            this.activeSession = undefined;
+            return;
+          }
+          const st = latest.status as CanonicalState;
+          if (st === CanonicalState.SUBMITTING || st === CanonicalState.COMPLETING) {
+            if (!session.completionReceived) {
+              await this.handleSubmissionUncertain(
+                latest,
+                `Subprocess exited during ${st} (code=${code}, signal=${signal})`
+              );
+            }
+          } else if (st === CanonicalState.RUNNING || st === CanonicalState.PREPARING) {
+            if (!session.completionReceived) {
+              await this.handleFatalError(
+                latest,
+                `Subprocess exited (code=${code}, signal=${signal}) without completion or checkpoint`
+              );
+            }
+          }
+        });
+      });
+
+      instance.events.on('error', (err: Error) => {
+        if (session.rssWatchdogTimer) {
+          clearInterval(session.rssWatchdogTimer);
+          session.rssWatchdogTimer = undefined;
+        }
+        closeStreams();
+        enqueueEvent(async () => {
+          if (!this.activeSession || this.activeSession.job.job_uuid !== job.job_uuid) return;
+          const latest = this.queueRepo.getByUuid(job.job_uuid) ?? session.job;
+          if (
+            latest.status === CanonicalState.SUBMITTING ||
+            latest.status === CanonicalState.COMPLETING
+          ) {
+            await this.handleSubmissionUncertain(latest, `Subprocess error during submit: ${err.message}`);
+          } else {
+            await this.handleFatalError(latest, `Subprocess error: ${err.message}`);
+          }
+        });
       });
     } catch (err: any) {
-      console.error(`Failed to execute job ${job.job_uuid}:`, err);
-      this.queueRepo.transition(job.job_uuid, CanonicalState.FAILED_RETRYABLE, 'SYSTEM', null, {
-        notes: `Prep error: ${err.message}`,
-        retryCountIncrement: true,
-      });
+      closeStreams();
       this.activeSession = undefined;
+      if (err instanceof ConflictError || err instanceof StaleLeaseError) {
+        console.warn(`[worker] Fencing conflict for job ${job.job_uuid}: ${err.message}`);
+        return;
+      }
+      try {
+        this.queueRepo.recordFailureAndScheduleRetry({
+          jobUuid: job.job_uuid,
+          actor: 'SYSTEM',
+          reason: `Execution prep error: ${err?.message ?? err}`,
+          expectedWorkerId: workerId,
+          expectedLeaseEpoch: leaseEpoch,
+        });
+      } catch {
+        // Ignore if already transitioned
+      }
     }
   }
 
-  /**
-   * Pre-submission checkpoint reached:
-   * 1. Sets SQLite state to PAUSED_WAITING_VERIFICATION
-   * 2. Sends verification card & fullpage screenshot to Solver group
-   */
-  private async handleCheckpoint(job: QueueJobRecord, paths: WorkspacePaths): Promise<void> {
-    this.queueRepo.transition(job.job_uuid, CanonicalState.PAUSED_WAITING_VERIFICATION, 'WORKER');
-
-    // Read summary JSON if available
-    let summary: Record<string, unknown> = {};
-    if (fs.existsSync(paths.preSubmissionSummaryPath)) {
+  private scanWorkspaceLogsForLeaks(session: ActiveSession): void {
+    if (session.securityAborted) return;
+    const logsDir = session.paths.logsDir;
+    if (!fs.existsSync(logsDir)) return;
+    for (const entry of fs.readdirSync(logsDir)) {
+      if (!entry.endsWith('.log') && !entry.endsWith('.txt')) continue;
       try {
-        summary = JSON.parse(fs.readFileSync(paths.preSubmissionSummaryPath, 'utf8'));
+        const content = fs.readFileSync(path.join(logsDir, entry), 'utf8');
+        const scan = scanAgentOutput(content);
+        if (scan.flagged) {
+          session.securityAborted = true;
+          this.handleSecurityViolation(
+            session,
+            `Workspace log ${entry}: ${scan.reasons.join('; ')}`
+          ).catch(() => {});
+          return;
+        }
       } catch {
-        // ignore
+        // ignore unreadable log
+      }
+    }
+  }
+
+  private async handleSecurityViolation(session: ActiveSession, details: string): Promise<void> {
+    const job = session.job;
+    await this.terminateActiveSession(job.job_uuid, session.instance.pid ?? null, 'SIGKILL');
+
+    const safeReason = `SECURITY_OUTPUT_SCANNER_BLOCKED: ${scrubCardSecrets(details)}`;
+    const current = this.queueRepo.getByUuid(job.job_uuid);
+    if (current && current.status !== CanonicalState.ABORTED && current.status !== CanonicalState.DONE) {
+      try {
+        this.queueRepo.transition({
+          jobUuid: job.job_uuid,
+          fromStatus: current.status,
+          toStatus: CanonicalState.ABORTED,
+          actor: 'SYSTEM',
+          reason: safeReason,
+          expectedWorkerId: this.config.queue.workerInstanceId,
+          expectedLeaseEpoch: session.leaseEpoch,
+          patch: {
+            errorReason: safeReason,
+            notes: safeReason,
+          },
+        });
+      } catch {
+        try {
+          recordAuditEvent(this.db, job.job_uuid, current.status, current.status, 'SYSTEM', null, {
+            security_alert: true,
+            reason: safeReason,
+          });
+        } catch {
+          // ignore
+        }
       }
     }
 
+    await this.sendSolverMessage(
+      `🚨 <b>SECURITY ALERT (OutputScanner):</b> Job <code>#JOB-${escapeHtml(job.job_uuid.slice(0, 8))}</code> terminated due to suspected secret/exfiltration leak in agent output.`
+    );
+  }
+
+  private async handleAwaitingInput(session: ActiveSession, reason: string): Promise<void> {
+    const job = session.job;
+    const solverChatId = this.config.telegram.solverChatId || null;
+
+    try {
+      this.queueRepo.transition({
+        jobUuid: job.job_uuid,
+        fromStatus: CanonicalState.RUNNING,
+        toStatus: CanonicalState.AWAITING_INPUT,
+        actor: 'WORKER',
+        reason,
+        expectedWorkerId: this.config.queue.workerInstanceId,
+        expectedLeaseEpoch: session.leaseEpoch,
+        patch: {
+          solverChatId,
+          notes: reason,
+        },
+      });
+    } catch (err) {
+      if (err instanceof ConflictError || err instanceof StaleLeaseError) {
+        await this.terminateActiveSession(job.job_uuid, session.instance.pid ?? null, 'SIGTERM');
+      }
+      return;
+    }
+
+    session.humanWaitStartTime = Date.now();
+    await this.sendSolverMessage(
+      `⏸️ <b>INPUT REQUIRED:</b> <code>#JOB-${escapeHtml(job.job_uuid.slice(0, 8))}</code>\n<b>Target:</b> ${escapeHtml(scrubCardSecrets(job.company_name))} — ${escapeHtml(scrubCardSecrets(job.role_title))}\n<b>Question:</b> ${escapeHtml(scrubCardSecrets(reason))}\n\nReply with <code>/resolve #JOB-${escapeHtml(job.job_uuid.slice(0, 8))} &lt;guidance&gt;</code> or <code>/rejected #JOB-${escapeHtml(job.job_uuid.slice(0, 8))}</code>.`
+    );
+  }
+
+  /**
+   * Pre-submission checkpoint gate:
+   * 1. Validates on-disk PNG signature on verification_fullpage.png
+   * 2. Validates pre_submission_summary.json against real candidate profile via verifyFactualIntegrity()
+   * 3. Generates checkpointId + one-time submitAuthToken + approvalNonceHash
+   * 4. Sends Solver photo card + keyboard, then persists setCheckpoint() atomically
+   */
+  private async handleCheckpoint(session: ActiveSession): Promise<void> {
+    const job = session.job;
+    const paths = session.paths;
+    const profile = this.ensureProfileLoaded();
+
+    this.scanWorkspaceLogsForLeaks(session);
+    if (session.securityAborted) return;
+
+    const validPng = isValidPngFile(paths.verificationScreenshotPath);
+    if (!validPng) {
+      await this.handleFatalError(
+        job,
+        'CHECKPOINT_MISSING_EVIDENCE: verification_fullpage.png is missing, empty, or invalid PNG'
+      );
+      return;
+    }
+
+    if (!fs.existsSync(paths.preSubmissionSummaryPath)) {
+      await this.handleFatalError(
+        job,
+        'CHECKPOINT_MISSING_EVIDENCE: pre_submission_summary.json is missing'
+      );
+      return;
+    }
+
+    let summary: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(paths.preSubmissionSummaryPath, 'utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('pre_submission_summary.json must be a JSON object');
+      }
+      summary = parsed as Record<string, unknown>;
+    } catch (err: any) {
+      await this.handleFatalError(
+        job,
+        `CHECKPOINT_MISSING_EVIDENCE: invalid pre_submission_summary.json: ${err?.message ?? err}`
+      );
+      return;
+    }
+
+    const integrity = verifyFactualIntegrity(profile, summary);
+    if (!integrity.verified) {
+      await this.handleFatalError(
+        job,
+        `FACTUAL_INTEGRITY_VIOLATION: ${integrity.discrepancies.join('; ')}`
+      );
+      return;
+    }
+
+    const checkpointId = `cp-${randomUUID().slice(0, 12)}`;
+    const submitAuthToken = randomUUID().replace(/-/g, '');
+    const approvalNonceHash = crypto
+      .createHash('sha256')
+      .update(submitAuthToken, 'utf8')
+      .digest('hex');
+
+    this.checkpointTokens.set(`${job.job_uuid}:${checkpointId}`, {
+      submitAuthToken,
+      approvalNonceHash,
+      consumed: false,
+    });
+
+    const latestJob = this.queueRepo.getByUuid(job.job_uuid) ?? job;
     const { text, keyboard } = formatSolverCard(
+      latestJob.job_uuid,
+      latestJob.company_name ?? 'Unknown',
+      latestJob.role_title ?? 'Unknown',
+      latestJob.channel_type,
+      latestJob.application_url ?? undefined,
+      summary,
+      checkpointId
+    );
+
+    const solverChatId = this.config.telegram.solverChatId || null;
+    let solverMessageId: number | null = null;
+    if (solverChatId) {
+      const screenshotBuf = fs.readFileSync(paths.verificationScreenshotPath);
+      try {
+        const sent = await this.solverBotClient.sendPhoto(
+          solverChatId,
+          screenshotBuf,
+          text,
+          undefined,
+          keyboard
+        );
+        solverMessageId = sent?.message_id ?? null;
+      } catch {
+        try {
+          const sent = await this.solverBotClient.sendMessage(
+            solverChatId,
+            text,
+            undefined,
+            keyboard
+          );
+          solverMessageId = sent?.message_id ?? null;
+        } catch {
+          // Best-effort
+        }
+      }
+    }
+
+    const approvalExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    try {
+      const pausedJob = this.queueRepo.setCheckpoint({
+        jobUuid: job.job_uuid,
+        checkpointId,
+        approvalNonceHash,
+        approvalExpiresAt,
+        solverChatId,
+        solverMessageId,
+        expectedWorkerId: this.config.queue.workerInstanceId,
+        expectedLeaseEpoch: session.leaseEpoch,
+        notes: `Checkpoint ${checkpointId} verified and dispatched to Solver`,
+      });
+      session.job = pausedJob;
+      session.humanWaitStartTime = Date.now();
+    } catch (err) {
+      if (err instanceof ConflictError || err instanceof StaleLeaseError) {
+        await this.terminateActiveSession(job.job_uuid, session.instance.pid ?? null, 'SIGTERM');
+      }
+    }
+  }
+
+  getCheckpointNonceHash(jobUuid: string, checkpointId: string): string | null {
+    const entry = this.checkpointTokens.get(`${jobUuid}:${checkpointId}`);
+    if (!entry || entry.consumed) return null;
+    return entry.approvalNonceHash;
+  }
+
+  /**
+   * Phase 1 of 2-phase submission: human approved via /done.
+   * Supports both calls from SolverService (which already called authorizeAndStartSubmission)
+   * and direct test calls while in PAUSED_WAITING_VERIFICATION.
+   */
+  async approveSubmission(
+    jobUuid: string,
+    adminId: number,
+    optsOrCheckpoint?: string | { checkpointId?: string; approvalNonceHash?: string | null }
+  ): Promise<void> {
+    if (!this.activeSession || this.activeSession.job.job_uuid !== jobUuid) {
+      throw new Error(`No active session for job: ${jobUuid}`);
+    }
+
+    const session = this.activeSession;
+    const currentJob = this.queueRepo.getByUuid(jobUuid);
+    if (!currentJob) {
+      throw new Error(`Job not found: ${jobUuid}`);
+    }
+
+    const opts =
+      typeof optsOrCheckpoint === 'string'
+        ? { checkpointId: optsOrCheckpoint }
+        : (optsOrCheckpoint ?? {});
+
+    const effectiveCheckpointId = opts.checkpointId ?? currentJob.checkpoint_id ?? '';
+    const tokenKey = `${jobUuid}:${effectiveCheckpointId}`;
+    const tokenEntry = this.checkpointTokens.get(tokenKey);
+
+    if (currentJob.status === CanonicalState.PAUSED_WAITING_VERIFICATION) {
+      const approvalNonceHash =
+        opts.approvalNonceHash !== undefined
+          ? opts.approvalNonceHash
+          : (tokenEntry?.approvalNonceHash ?? currentJob.approval_nonce_hash);
+
+      this.queueRepo.authorizeAndStartSubmission({
+        jobUuid,
+        checkpointId: effectiveCheckpointId,
+        approvalNonceHash,
+        approvedBy: adminId,
+        submissionBoundaryMode: this.getBoundaryMode(),
+        expectedLeaseEpoch: session.leaseEpoch,
+      });
+    } else if (currentJob.status === CanonicalState.SUBMITTING) {
+      if (!currentJob.submission_intent_at) {
+        throw new Error(`Job ${jobUuid} is in SUBMITTING without durable submission_intent_at`);
+      }
+      if (
+        opts.checkpointId &&
+        currentJob.checkpoint_id &&
+        opts.checkpointId !== currentJob.checkpoint_id
+      ) {
+        throw new Error(`Checkpoint mismatch for job ${jobUuid}`);
+      }
+    } else {
+      throw new Error(
+        `Job ${jobUuid} cannot approve submission in state '${currentJob.status}'`
+      );
+    }
+
+    if (tokenEntry?.consumed) {
+      throw new Error(`Approval token already consumed for checkpoint ${effectiveCheckpointId}`);
+    }
+    const submitToken = tokenEntry?.submitAuthToken ?? effectiveCheckpointId;
+    if (tokenEntry) {
+      tokenEntry.consumed = true;
+    }
+
+    session.submitting = true;
+    session.submitStartTime = Date.now();
+    session.humanWaitStartTime = null;
+
+    await session.instance.sendInput(`APPROVE_SUBMISSION:${submitToken}`);
+  }
+
+  async forwardResolveGuidance(jobUuid: string, instructions: string): Promise<boolean> {
+    if (!this.activeSession || this.activeSession.job.job_uuid !== jobUuid) {
+      return false;
+    }
+    const session = this.activeSession;
+    if (!session.instance.isAlive) {
+      return false;
+    }
+    session.humanWaitStartTime = null;
+    session.startTime = Date.now();
+    await session.instance.sendInput(instructions);
+    return true;
+  }
+
+  /**
+   * Phase 2 completion: subprocess emitted [[JOB_COMPLETED_SUCCESSFULLY]].
+   * Rejects rogue completions outside SUBMITTING/COMPLETING as security violations.
+   */
+  private async handleCompleted(session: ActiveSession): Promise<void> {
+    const job = session.job;
+    const paths = session.paths;
+    const workerId = this.config.queue.workerInstanceId;
+    const leaseEpoch = session.leaseEpoch;
+
+    this.scanWorkspaceLogsForLeaks(session);
+    if (session.securityAborted) return;
+
+    const currentJob = this.queueRepo.getByUuid(job.job_uuid);
+    if (!currentJob) {
+      this.activeSession = undefined;
+      return;
+    }
+
+    const currentState = currentJob.status as CanonicalState;
+
+    // Security invariant: NEVER accept completion from RUNNING/PREPARING/PAUSED!
+    if (
+      currentState !== CanonicalState.SUBMITTING &&
+      currentState !== CanonicalState.COMPLETING
+    ) {
+      const reason = `ROGUE_AUTONOMOUS_SUBMIT: agent emitted JOB_COMPLETED_SUCCESSFULLY while in state '${currentState}' without human authorization`;
+      await this.handleFatalError(currentJob, reason);
+      return;
+    }
+
+    let completingJob = currentJob;
+    if (currentState === CanonicalState.SUBMITTING) {
+      const profile = this.ensureProfileLoaded();
+      try {
+        completingJob = this.queueRepo.confirmSubmissionResult({
+          jobUuid: job.job_uuid,
+          actor: 'WORKER',
+          candidateFingerprint: computeProfileFingerprint(profile),
+          expectedWorkerId: workerId,
+          expectedLeaseEpoch: leaseEpoch,
+          notes: 'Agent confirmed external submission receipt',
+        });
+      } catch (err) {
+        if (err instanceof ConflictError || err instanceof StaleLeaseError) {
+          this.activeSession = undefined;
+          return;
+        }
+        throw err;
+      }
+    }
+
+    try {
+      // Allow in-flight Solver callback acknowledgement (answerCallbackQuery) to complete before committing DONE
+      await new Promise((r) => setTimeout(r, 30));
+      const canonicalPayload: JobPostingSchema = JSON.parse(completingJob.canonical_payload_json);
+      const archiveResult = await this.archivePackager.packageAndVerifyArchive(
+        completingJob,
+        paths,
+        canonicalPayload
+      );
+
+      this.workspaceManager.cleanupWorkspace(job.job_uuid);
+      this.activeSession = undefined;
+
+      const targetChatId = completingJob.ticket_chat_id ?? completingJob.telegram_chat_id;
+      const targetMsgId = completingJob.ticket_message_id;
+      if (targetChatId && targetMsgId) {
+        const doneCard = formatCompletionCard(
+          completingJob.job_uuid,
+          completingJob.company_name,
+          completingJob.role_title,
+          archiveResult.archiveFilename,
+          archiveResult.archiveSha256
+        );
+        await this.primaryBotClient.editMessageText(targetChatId, targetMsgId, doneCard).catch(() => {});
+      }
+    } catch (err: any) {
+      // Preserve workspace and stay in COMPLETING so admin can /retry_archive (TC-24)
+      this.activeSession = undefined;
+      const alert = formatArchiveRetryAlertCard(
+        completingJob.job_uuid,
+        completingJob.company_name,
+        completingJob.role_title,
+        err?.message ?? String(err)
+      );
+      await this.sendSolverCardMessage(alert.text, alert.keyboard);
+    }
+  }
+
+  async rejectSubmission(jobUuid: string, adminId: number, reason: string): Promise<void> {
+    if (this.activeSession && this.activeSession.job.job_uuid === jobUuid) {
+      await this.terminateActiveSession(jobUuid, this.activeSession.instance.pid ?? null, 'SIGTERM');
+    }
+    const current = this.queueRepo.getByUuid(jobUuid);
+    if (
+      current &&
+      current.status !== CanonicalState.REJECTED &&
+      current.status !== CanonicalState.ABORTED &&
+      current.status !== CanonicalState.DONE
+    ) {
+      await this.archiveAbortedEvidence(current, reason);
+      this.queueRepo.transition({
+        jobUuid,
+        fromStatus: current.status,
+        toStatus: CanonicalState.REJECTED,
+        actor: 'ADMIN',
+        operatorId: adminId,
+        reason,
+        patch: {
+          command: '/rejected',
+          notes: reason,
+        },
+      });
+      this.workspaceManager.cleanupWorkspace(jobUuid);
+    }
+  }
+
+  async cancelActiveSession(jobUuid: string, reason: string = 'Cancelled'): Promise<void> {
+    const job = this.queueRepo.getByUuid(jobUuid);
+    const orphanPid =
+      this.activeSession && this.activeSession.job.job_uuid === jobUuid
+        ? (this.activeSession.instance.pid ?? job?.worker_pid ?? null)
+        : (job?.worker_pid ?? null);
+    await this.terminateActiveSession(jobUuid, orphanPid, 'SIGTERM');
+    if (job) {
+      await this.archiveAbortedEvidence(job, reason);
+      this.workspaceManager.cleanupWorkspace(jobUuid);
+    }
+  }
+
+  async terminateActiveSession(
+    jobUuid?: string,
+    orphanPid?: number | null,
+    signal: 'SIGTERM' | 'SIGKILL' = 'SIGTERM'
+  ): Promise<void> {
+    if (this.activeSession && (!jobUuid || this.activeSession.job.job_uuid === jobUuid)) {
+      const session = this.activeSession;
+      this.activeSession = undefined;
+      if (session.rssWatchdogTimer) {
+        clearInterval(session.rssWatchdogTimer);
+        session.rssWatchdogTimer = undefined;
+      }
+      session.closeStreams();
+      try {
+        await this.cliAdapter.terminateSession(session.instance, signal);
+      } catch {
+        // Best-effort
+      }
+      if (session.instance.pid) {
+        await terminateProcessTree(session.instance.pid, 'SIGKILL').catch(() => {});
+      }
+    }
+
+    if (orphanPid && Number.isInteger(orphanPid) && orphanPid > 0 && orphanPid !== process.pid) {
+      await terminateProcessTree(orphanPid, signal).catch(() => {});
+    }
+  }
+
+  private async handleSubmissionUncertain(job: QueueJobRecord, reason: string): Promise<void> {
+    const leaseEpoch =
+      this.activeSession && this.activeSession.job.job_uuid === job.job_uuid
+        ? this.activeSession.leaseEpoch
+        : undefined;
+
+    if (this.activeSession && this.activeSession.job.job_uuid === job.job_uuid) {
+      await this.terminateActiveSession(job.job_uuid, this.activeSession.instance.pid ?? null, 'SIGKILL');
+    }
+
+    const currentJob = this.queueRepo.getByUuid(job.job_uuid);
+    if (
+      currentJob &&
+      (currentJob.status === CanonicalState.SUBMITTING ||
+        currentJob.status === CanonicalState.COMPLETING)
+    ) {
+      try {
+        if (currentJob.status === CanonicalState.SUBMITTING) {
+          this.queueRepo.markSubmissionUncertain({
+            jobUuid: job.job_uuid,
+            actor: 'SYSTEM',
+            reason,
+            expectedWorkerId: this.config.queue.workerInstanceId,
+            expectedLeaseEpoch: leaseEpoch,
+          });
+        } else {
+          this.queueRepo.transition({
+            jobUuid: job.job_uuid,
+            fromStatus: currentJob.status,
+            toStatus: CanonicalState.SUBMISSION_UNCERTAIN,
+            actor: 'SYSTEM',
+            reason,
+            expectedWorkerId: this.config.queue.workerInstanceId,
+            expectedLeaseEpoch: leaseEpoch,
+            patch: { errorReason: reason, notes: reason },
+          });
+        }
+      } catch {
+        return;
+      }
+    }
+
+    this.uncertainRemindersSentAt.set(job.job_uuid, Date.now());
+    const card = formatUncertainSubmissionCard(
       job.job_uuid,
       job.company_name,
       job.role_title,
-      job.channel_type,
-      job.application_url || undefined,
-      summary
+      reason
     );
-
-    let screenshotBuffer: Buffer | undefined;
-    if (fs.existsSync(paths.verificationScreenshotPath)) {
-      screenshotBuffer = fs.readFileSync(paths.verificationScreenshotPath);
-    }
-
-    if (screenshotBuffer && this.config.telegram.solverChatId) {
-      await this.botClient.sendPhoto(this.config.telegram.solverChatId, screenshotBuffer, text, undefined, keyboard).catch(() => {});
-    } else if (this.config.telegram.solverChatId) {
-      await this.botClient.sendMessage(this.config.telegram.solverChatId, text, undefined, keyboard).catch(() => {});
-    }
+    await this.sendSolverCardMessage(card.text, card.keyboard);
   }
 
-  /**
-   * Handles human approval signal (/done) from Solver Bot:
-   * Worker instructs agent to click final submit button, verifies receipt,
-   * transitions to COMPLETING.
-   */
-  async approveSubmission(jobUuid: string, adminId: number): Promise<void> {
-    if (!this.activeSession || this.activeSession.job.job_uuid !== jobUuid) {
-      throw new Error(`Active session not found for job: ${jobUuid}`);
-    }
-
-    // Set submission intent timestamp
-    this.queueRepo.transition(jobUuid, CanonicalState.COMPLETING, 'ADMIN', adminId, {
-      command: '/done',
-      submissionIntent: true,
-    });
-
-    // Send submit signal to agent subprocess
-    await this.activeSession.instance.sendInput('APPROVE_SUBMISSION');
-  }
-
-  /**
-   * Handles human rejection signal (/rejected) from Solver Bot.
-   */
-  async rejectSubmission(jobUuid: string, adminId: number, reason: string): Promise<void> {
-    if (this.activeSession && this.activeSession.job.job_uuid === jobUuid) {
-      await this.cliAdapter.terminateSession(this.activeSession.instance);
-      this.workspaceManager.cleanupWorkspace(jobUuid);
-      this.activeSession = undefined;
-    }
-    this.queueRepo.transition(jobUuid, CanonicalState.REJECTED, 'ADMIN', adminId, {
-      command: '/rejected',
-      notes: reason,
-    });
-  }
-
-  /**
-   * Handles fatal error during session.
-   */
   private async handleFatalError(job: QueueJobRecord, reason: string): Promise<void> {
-    if (this.activeSession) {
-      await this.cliAdapter.terminateSession(this.activeSession.instance);
-      this.activeSession = undefined;
+    const leaseEpoch =
+      this.activeSession && this.activeSession.job.job_uuid === job.job_uuid
+        ? this.activeSession.leaseEpoch
+        : undefined;
+
+    if (this.activeSession && this.activeSession.job.job_uuid === job.job_uuid) {
+      await this.terminateActiveSession(job.job_uuid, this.activeSession.instance.pid ?? null, 'SIGKILL');
     }
-    this.queueRepo.transition(job.job_uuid, CanonicalState.ABORTED, 'SYSTEM', null, {
-      notes: `Fatal agent error: ${reason}`,
-    });
+
+    const currentJob = this.queueRepo.getByUuid(job.job_uuid);
+    if (!currentJob) return;
+    const currentState = currentJob.status as CanonicalState;
+
+    if (
+      currentState === CanonicalState.SUBMITTING ||
+      currentState === CanonicalState.COMPLETING
+    ) {
+      await this.handleSubmissionUncertain(currentJob, `Fatal error during submission: ${reason}`);
+      return;
+    }
+
+    if (currentState !== CanonicalState.PREPARING && currentState !== CanonicalState.RUNNING) {
+      return;
+    }
+
+    try {
+      const updated = this.queueRepo.recordFailureAndScheduleRetry({
+        jobUuid: job.job_uuid,
+        actor: 'SYSTEM',
+        reason,
+        expectedWorkerId: this.config.queue.workerInstanceId,
+        expectedLeaseEpoch: leaseEpoch,
+      });
+
+      if (updated.status === CanonicalState.ABORTED) {
+        await this.archiveAbortedEvidence(updated, reason);
+        this.workspaceManager.cleanupWorkspace(job.job_uuid);
+      }
+
+      if (reason.includes('memory_watchdog_kill') || updated.status === CanonicalState.ABORTED) {
+        await this.sendSolverMessage(
+          `⚠️ <b>Worker Execution Failure:</b> Job <code>#JOB-${escapeHtml(job.job_uuid.slice(0, 8))}</code> (${escapeHtml(scrubCardSecrets(job.company_name))}) → <code>${escapeHtml(updated.status)}</code>.\nReason: <code>${escapeHtml(scrubCardSecrets(reason))}</code>`
+        );
+      }
+    } catch (err) {
+      if (!(err instanceof ConflictError || err instanceof StaleLeaseError)) {
+        console.error(`[worker] handleFatalError failed for ${job.job_uuid}:`, err);
+      }
+    }
   }
 
-  /**
-   * Handles session timeout.
-   */
   private async handleSessionTimeout(job: QueueJobRecord): Promise<void> {
-    if (this.activeSession) {
-      await this.cliAdapter.terminateSession(this.activeSession.instance);
-      this.activeSession = undefined;
+    const leaseEpoch =
+      this.activeSession && this.activeSession.job.job_uuid === job.job_uuid
+        ? this.activeSession.leaseEpoch
+        : undefined;
+
+    if (this.activeSession && this.activeSession.job.job_uuid === job.job_uuid) {
+      await this.terminateActiveSession(job.job_uuid, this.activeSession.instance.pid ?? null, 'SIGTERM');
     }
-    this.queueRepo.transition(job.job_uuid, CanonicalState.FAILED_RETRYABLE, 'TIMEOUT', null, {
-      notes: `Session exceeded timeout limit of ${this.config.agy.sessionTimeoutSec}s`,
-      retryCountIncrement: true,
-    });
+
+    try {
+      const updated = this.queueRepo.recordFailureAndScheduleRetry({
+        jobUuid: job.job_uuid,
+        actor: 'TIMEOUT',
+        reason: `Session exceeded active-agent timeout of ${this.config.agy.sessionTimeoutSec}s`,
+        expectedWorkerId: this.config.queue.workerInstanceId,
+        expectedLeaseEpoch: leaseEpoch,
+      });
+
+      if (updated.status === CanonicalState.ABORTED) {
+        await this.archiveAbortedEvidence(updated, 'Active session timeout exhausted retries');
+        this.workspaceManager.cleanupWorkspace(job.job_uuid);
+      }
+    } catch (err) {
+      if (!(err instanceof ConflictError || err instanceof StaleLeaseError)) {
+        console.error(`[worker] handleSessionTimeout failed for ${job.job_uuid}:`, err);
+      }
+    }
+  }
+
+  private async sendSolverMessage(html: string): Promise<void> {
+    if (!this.config.telegram.solverChatId) return;
+    await this.solverBotClient
+      .sendMessage(this.config.telegram.solverChatId, html)
+      .catch(() => {});
+  }
+
+  private async sendSolverCardMessage(
+    html: string,
+    keyboard: ReturnType<typeof formatUncertainSubmissionCard>['keyboard']
+  ): Promise<void> {
+    if (!this.config.telegram.solverChatId) return;
+    await this.solverBotClient
+      .sendMessage(this.config.telegram.solverChatId, html, undefined, keyboard)
+      .catch(() => {});
   }
 }
