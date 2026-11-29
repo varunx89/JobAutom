@@ -1,7 +1,16 @@
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
-import type { AppConfig, SystemPaths, TelegramConfig, AgyCliConfig, SkillsConfig, TelemetryConfig, QueueConfig } from './types.ts';
+import type {
+  AppConfig,
+  DeepPartial,
+  SystemPaths,
+  TelegramConfig,
+  AgyCliConfig,
+  SkillsConfig,
+  TelemetryConfig,
+  QueueConfig,
+} from './types.ts';
 
 /**
  * Resolves safe absolute path and ensures no illegal traversal outside expected boundaries.
@@ -17,40 +26,148 @@ export function resolveSafePath(basePath: string, relativeOrAbsolute: string): s
  * Parses integer with fallback.
  */
 function parseIntSafe(val: string | undefined, fallback: number): number {
-  if (!val) return fallback;
-  const parsed = parseInt(val, 10);
-  return isNaN(parsed) ? fallback : parsed;
+  if (val === undefined || val.trim() === '') return fallback;
+  const trimmed = val.trim();
+  if (!/^-?\d+$/.test(trimmed)) return fallback;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(parsed) ? parsed : fallback;
 }
 
 /**
- * Parses integer array from comma-separated string or JSON array string.
+ * Parses float with fallback.
  */
-function parseIntArray(val: string | undefined, fallback: number[] = []): number[] {
-  if (!val) return fallback;
+function parseFloatSafe(val: string | undefined, fallback: number): number {
+  if (val === undefined || val.trim() === '') return fallback;
+  const parsed = Number(val.trim());
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+/**
+ * Parses non-zero integer ID array from comma-separated string or JSON array string.
+ * Fails closed (returns []) if input is empty, malformed, or contains invalid/zero entries.
+ */
+export function parseIntArray(val: string | undefined, fallback: number[] = []): number[] {
+  if (val === undefined) return fallback;
+  const trimmed = val.trim();
+  if (!trimmed) return [];
+
   try {
-    if (val.trim().startsWith('[')) {
-      const parsed = JSON.parse(val);
-      if (Array.isArray(parsed)) return parsed.map((n) => Number(n)).filter((n) => !isNaN(n));
+    if (trimmed.startsWith('[')) {
+      const parsed = JSON.parse(trimmed);
+      if (!Array.isArray(parsed)) return [];
+      const ids: number[] = [];
+      for (const item of parsed) {
+        if (typeof item === 'number') {
+          if (!Number.isSafeInteger(item) || item === 0) return [];
+          ids.push(item);
+        } else if (typeof item === 'string' && /^-?\d+$/.test(item.trim())) {
+          const n = Number.parseInt(item.trim(), 10);
+          if (!Number.isSafeInteger(n) || n === 0) return [];
+          ids.push(n);
+        } else {
+          return [];
+        }
+      }
+      return ids;
     }
-    return val.split(',').map((s) => parseInt(s.trim(), 10)).filter((n) => !isNaN(n));
+
+    const parts = trimmed.split(',').map((s) => s.trim());
+    if (parts.some((p) => p.length === 0 || !/^-?\d+$/.test(p))) {
+      return [];
+    }
+    const ids = parts.map((p) => Number.parseInt(p, 10));
+    if (ids.some((n) => !Number.isSafeInteger(n) || n === 0)) {
+      return [];
+    }
+    return ids;
   } catch {
-    return fallback;
+    return [];
   }
 }
 
-/**
- * Loads configuration from environment variables with safe defaults.
- */
-export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
-  const root = path.resolve(process.env.JOBAUTOM_ROOT || process.cwd());
+function sanitizeIdArrayFromFile(raw: unknown): number[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) return [];
+  const ids: number[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'number' || !Number.isSafeInteger(item) || item === 0) {
+      return [];
+    }
+    ids.push(item);
+  }
+  return ids;
+}
 
-  const dataDir = resolveSafePath(root, process.env.JOBAUTOM_DATA_DIR || path.join(root, 'data'));
-  const workspaceRoot = resolveSafePath(root, process.env.JOBAUTOM_WORKSPACE_ROOT || path.join(root, 'workspaces'));
-  const archiveDir = resolveSafePath(root, process.env.JOBAUTOM_ARCHIVE_DIR || path.join(root, 'appliedData'));
-  const resumesDir = resolveSafePath(root, process.env.JOBAUTOM_RESUMES_DIR || path.join(root, 'master_resumes'));
-  const configDir = resolveSafePath(root, process.env.JOBAUTOM_CONFIG_DIR || path.join(root, 'config'));
-  const databasePath = process.env.JOBAUTOM_DATABASE_PATH
-    ? resolveSafePath(root, process.env.JOBAUTOM_DATABASE_PATH)
+function readJsonConfigFile(configDir: string): DeepPartial<AppConfig> {
+  const filePath = path.join(configDir, 'jobautom.config.json');
+  if (!fs.existsSync(filePath)) {
+    return {};
+  }
+  const raw = fs.readFileSync(filePath, 'utf8');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(
+      `Invalid JSON in configuration file ${filePath}: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Configuration file ${filePath} must contain a JSON object`);
+  }
+  return parsed as DeepPartial<AppConfig>;
+}
+
+/**
+ * Loads configuration with precedence:
+ *   explicit overrides > environment variables > ${JOBAUTOM_CONFIG_DIR}/jobautom.config.json > neutral defaults
+ */
+export function loadConfig(overrides: DeepPartial<AppConfig> = {}): AppConfig {
+  const root = path.resolve(
+    overrides.paths?.jobautomRoot || process.env.JOBAUTOM_ROOT || process.cwd()
+  );
+  const configDir = resolveSafePath(
+    root,
+    overrides.paths?.configDir || process.env.JOBAUTOM_CONFIG_DIR || path.join(root, 'config')
+  );
+
+  const fileCfg = readJsonConfigFile(configDir);
+
+  const dataDir = resolveSafePath(
+    root,
+    overrides.paths?.dataDir ||
+      process.env.JOBAUTOM_DATA_DIR ||
+      fileCfg.paths?.dataDir ||
+      path.join(root, 'data')
+  );
+  const workspaceRoot = resolveSafePath(
+    root,
+    overrides.paths?.workspaceRoot ||
+      process.env.JOBAUTOM_WORKSPACE_ROOT ||
+      fileCfg.paths?.workspaceRoot ||
+      path.join(root, 'workspaces')
+  );
+  const archiveDir = resolveSafePath(
+    root,
+    overrides.paths?.archiveDir ||
+      process.env.JOBAUTOM_ARCHIVE_DIR ||
+      fileCfg.paths?.archiveDir ||
+      path.join(root, 'appliedData')
+  );
+  const resumesDir = resolveSafePath(
+    root,
+    overrides.paths?.resumesDir ||
+      process.env.JOBAUTOM_RESUMES_DIR ||
+      fileCfg.paths?.resumesDir ||
+      path.join(root, 'master_resumes')
+  );
+  const dbPathInput =
+    overrides.paths?.databasePath ||
+    process.env.JOBAUTOM_DATABASE_PATH ||
+    process.env.JOBAUTOM_DB_PATH ||
+    fileCfg.paths?.databasePath;
+  const databasePath = dbPathInput
+    ? resolveSafePath(root, dbPathInput)
     : path.join(dataDir, 'queue.db');
 
   const paths: SystemPaths = {
@@ -63,52 +180,164 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     databasePath,
   };
 
+  const fileAdminIds = sanitizeIdArrayFromFile(fileCfg.telegram?.adminUserIds);
+  const fileMasterAdminIds = sanitizeIdArrayFromFile(fileCfg.telegram?.masterAdminUserIds);
+
   const telegram: TelegramConfig = {
-    ingestionBotToken: process.env.TELEGRAM_INGESTION_BOT_TOKEN || '',
-    solverBotToken: process.env.TELEGRAM_SOLVER_BOT_TOKEN || '',
-    primaryChatId: parseIntSafe(process.env.TELEGRAM_PRIMARY_CHAT_ID, 0),
-    solverChatId: parseIntSafe(process.env.TELEGRAM_SOLVER_CHAT_ID, 0),
-    adminUserIds: parseIntArray(process.env.ADMIN_USER_IDS, []),
+    apiBaseUrl:
+      process.env.TELEGRAM_API_BASE_URL !== undefined
+        ? process.env.TELEGRAM_API_BASE_URL || undefined
+        : fileCfg.telegram?.apiBaseUrl || undefined,
+    ingestionBotToken:
+      process.env.TELEGRAM_INGESTION_BOT_TOKEN ?? fileCfg.telegram?.ingestionBotToken ?? '',
+    solverBotToken:
+      process.env.TELEGRAM_SOLVER_BOT_TOKEN ?? fileCfg.telegram?.solverBotToken ?? '',
+    primaryChatId:
+      process.env.TELEGRAM_PRIMARY_CHAT_ID !== undefined
+        ? parseIntSafe(process.env.TELEGRAM_PRIMARY_CHAT_ID, 0)
+        : (fileCfg.telegram?.primaryChatId ?? 0),
+    solverChatId:
+      process.env.TELEGRAM_SOLVER_CHAT_ID !== undefined
+        ? parseIntSafe(process.env.TELEGRAM_SOLVER_CHAT_ID, 0)
+        : (fileCfg.telegram?.solverChatId ?? 0),
+    adminUserIds:
+      process.env.ADMIN_USER_IDS !== undefined
+        ? parseIntArray(process.env.ADMIN_USER_IDS, [])
+        : (fileAdminIds ?? []),
+    masterAdminUserIds:
+      process.env.MASTER_ADMIN_USER_IDS !== undefined
+        ? parseIntArray(process.env.MASTER_ADMIN_USER_IDS, [])
+        : (fileMasterAdminIds ?? []),
+    pollingTimeoutSec:
+      process.env.TELEGRAM_POLLING_TIMEOUT_SEC !== undefined
+        ? parseIntSafe(process.env.TELEGRAM_POLLING_TIMEOUT_SEC, 20)
+        : (fileCfg.telegram?.pollingTimeoutSec ?? 20),
+    perUserRateLimitMax:
+      process.env.TELEGRAM_RATE_LIMIT_MAX !== undefined
+        ? parseIntSafe(process.env.TELEGRAM_RATE_LIMIT_MAX, 10)
+        : (fileCfg.telegram?.perUserRateLimitMax ?? 10),
+    perUserRateLimitWindowSec:
+      process.env.TELEGRAM_RATE_LIMIT_WINDOW_SEC !== undefined
+        ? parseIntSafe(process.env.TELEGRAM_RATE_LIMIT_WINDOW_SEC, 60)
+        : (fileCfg.telegram?.perUserRateLimitWindowSec ?? 60),
   };
 
   const agy: AgyCliConfig = {
-    executablePath: process.env.ANTIGRAVITY_CLI_PATH || 'agy',
-    launchAdapter: (process.env.AGY_LAUNCH_ADAPTER as any) || 'fake',
-    defaultModel: process.env.AGY_DEFAULT_MODEL || 'inherit',
-    sessionTimeoutSec: parseIntSafe(process.env.AGY_SESSION_TIMEOUT_SEC, 600),
-    extraFlags: process.env.AGY_EXTRA_FLAGS ? process.env.AGY_EXTRA_FLAGS.split(' ').filter(Boolean) : [],
+    executablePath:
+      process.env.ANTIGRAVITY_CLI_PATH || fileCfg.agy?.executablePath || 'agy',
+    launchAdapter:
+      ((process.env.AGY_LAUNCH_ADAPTER as AgyCliConfig['launchAdapter'] | undefined) ||
+        fileCfg.agy?.launchAdapter ||
+        'subprocess'),
+    defaultModel:
+      process.env.AGY_DEFAULT_MODEL || fileCfg.agy?.defaultModel || 'inherit',
+    sessionTimeoutSec:
+      process.env.AGY_SESSION_TIMEOUT_SEC !== undefined
+        ? parseIntSafe(process.env.AGY_SESSION_TIMEOUT_SEC, 600)
+        : (fileCfg.agy?.sessionTimeoutSec ?? 600),
+    submitTimeoutSec:
+      process.env.AGY_SUBMIT_TIMEOUT_SEC !== undefined
+        ? parseIntSafe(process.env.AGY_SUBMIT_TIMEOUT_SEC, 120)
+        : (fileCfg.agy?.submitTimeoutSec ?? 120),
+    strictSubmissionBoundary:
+      process.env.AGY_STRICT_SUBMISSION_BOUNDARY !== undefined
+        ? process.env.AGY_STRICT_SUBMISSION_BOUNDARY.toLowerCase() !== 'false'
+        : (fileCfg.agy?.strictSubmissionBoundary ?? true),
+    extraFlags: process.env.AGY_EXTRA_FLAGS
+      ? process.env.AGY_EXTRA_FLAGS.split(' ').filter(Boolean)
+      : (fileCfg.agy?.extraFlags ?? []),
   };
 
   const skills: SkillsConfig = {
-    agenticleafEndpoint: process.env.AGENTICLEAF_ENDPOINT || 'http://127.0.0.1:3013',
-    browserCdpEndpoint: process.env.BROWSER_CDP_ENDPOINT || 'http://127.0.0.1:9222',
-    compilerBinPath: process.env.TECTONIC_BIN_PATH || 'tectonic',
-    maxRepairCycles: parseIntSafe(process.env.LATEX_MAX_REPAIR_CYCLES, 2),
-    gformsInjectionDefenseLevel: (process.env.GFORMS_INJECTION_DEFENSE_LEVEL as any) || 'strict',
+    agenticleafEndpoint:
+      process.env.AGENTICLEAF_ENDPOINT ?? fileCfg.skills?.agenticleafEndpoint ?? '',
+    browserCdpEndpoint:
+      process.env.BROWSER_CDP_ENDPOINT ?? fileCfg.skills?.browserCdpEndpoint ?? '',
+    compilerBinPath:
+      process.env.TECTONIC_BIN_PATH || fileCfg.skills?.compilerBinPath || 'tectonic',
+    maxRepairCycles:
+      process.env.LATEX_MAX_REPAIR_CYCLES !== undefined
+        ? parseIntSafe(process.env.LATEX_MAX_REPAIR_CYCLES, 2)
+        : (fileCfg.skills?.maxRepairCycles ?? 2),
+    gformsInjectionDefenseLevel:
+      ((process.env.GFORMS_INJECTION_DEFENSE_LEVEL as SkillsConfig['gformsInjectionDefenseLevel'] | undefined) ||
+        fileCfg.skills?.gformsInjectionDefenseLevel ||
+        'strict'),
   };
 
   const telemetry: TelemetryConfig = {
-    provider: (process.env.RESOURCE_TELEMETRY_PROVIDER as any) || 'os_module',
-    endpointUrl: process.env.TELEMETRY_ENDPOINT_URL,
-    minFreeRamMb: parseIntSafe(process.env.MIN_FREE_RAM_MB, 256),
-    maxWorkerRssMb: parseIntSafe(process.env.MAX_WORKER_RSS_MB, 1024),
-    maxSocTempCelsius: parseIntSafe(process.env.MAX_SOC_TEMP_CELSIUS, 75),
-    sensorsSupported: process.env.HOST_SENSORS_SUPPORTED === 'true',
+    provider:
+      ((process.env.RESOURCE_TELEMETRY_PROVIDER as TelemetryConfig['provider'] | undefined) ||
+        fileCfg.telemetry?.provider ||
+        'os_module'),
+    endpointUrl:
+      process.env.TELEMETRY_ENDPOINT_URL !== undefined
+        ? process.env.TELEMETRY_ENDPOINT_URL || undefined
+        : (fileCfg.telemetry?.endpointUrl ?? undefined),
+    minFreeRamMb:
+      process.env.MIN_FREE_RAM_MB !== undefined
+        ? parseIntSafe(process.env.MIN_FREE_RAM_MB, 256)
+        : (fileCfg.telemetry?.minFreeRamMb ?? 256),
+    maxWorkerRssMb:
+      process.env.MAX_WORKER_RSS_MB !== undefined
+        ? parseIntSafe(process.env.MAX_WORKER_RSS_MB, 1024)
+        : (fileCfg.telemetry?.maxWorkerRssMb ?? 1024),
+    maxSocTempCelsius:
+      process.env.MAX_SOC_TEMP_CELSIUS !== undefined
+        ? parseIntSafe(process.env.MAX_SOC_TEMP_CELSIUS, 75)
+        : (fileCfg.telemetry?.maxSocTempCelsius ?? 75),
+    sensorsSupported:
+      process.env.HOST_SENSORS_SUPPORTED !== undefined
+        ? process.env.HOST_SENSORS_SUPPORTED === 'true'
+        : (fileCfg.telemetry?.sensorsSupported ?? false),
   };
 
+  const defaultWorkerId = `worker-${os.hostname()}-${process.pid}`;
   const queue: QueueConfig = {
-    workerInstanceId: process.env.WORKER_INSTANCE_ID || `worker-${os.hostname()}-${process.pid}`,
-    leaseDurationSec: parseIntSafe(process.env.QUEUE_LEASE_DURATION_SEC, 900), // 15 mins
-    heartbeatIntervalSec: parseIntSafe(process.env.QUEUE_HEARTBEAT_SEC, 15),
-    maxRetries: parseIntSafe(process.env.QUEUE_MAX_RETRIES, 2),
-    maxPendingQueueSize: parseIntSafe(process.env.MAX_PENDING_QUEUE_SIZE, 100),
-    staleLeaseThresholdSec: parseIntSafe(process.env.STALE_LEASE_THRESHOLD_SEC, 900),
+    workerInstanceId:
+      process.env.WORKER_INSTANCE_ID ||
+      (fileCfg.queue?.workerInstanceId && fileCfg.queue.workerInstanceId.trim().length > 0
+        ? fileCfg.queue.workerInstanceId.trim()
+        : defaultWorkerId),
+    leaseDurationSec:
+      process.env.QUEUE_LEASE_DURATION_SEC !== undefined
+        ? parseIntSafe(process.env.QUEUE_LEASE_DURATION_SEC, 900)
+        : (fileCfg.queue?.leaseDurationSec ?? 900),
+    heartbeatIntervalSec:
+      process.env.QUEUE_HEARTBEAT_SEC !== undefined
+        ? parseIntSafe(process.env.QUEUE_HEARTBEAT_SEC, 15)
+        : (fileCfg.queue?.heartbeatIntervalSec ?? 15),
+    maxRetries:
+      process.env.QUEUE_MAX_RETRIES !== undefined
+        ? parseIntSafe(process.env.QUEUE_MAX_RETRIES, 2)
+        : (fileCfg.queue?.maxRetries ?? 2),
+    maxPendingQueueSize:
+      process.env.MAX_PENDING_QUEUE_SIZE !== undefined
+        ? parseIntSafe(process.env.MAX_PENDING_QUEUE_SIZE, 50)
+        : (fileCfg.queue?.maxPendingQueueSize ?? 50),
+    staleLeaseThresholdSec:
+      process.env.STALE_LEASE_THRESHOLD_SEC !== undefined
+        ? parseIntSafe(process.env.STALE_LEASE_THRESHOLD_SEC, 900)
+        : (fileCfg.queue?.staleLeaseThresholdSec ?? 900),
+    estimatedWaitMinutesPerJob:
+      process.env.ESTIMATED_WAIT_MINUTES_PER_JOB !== undefined
+        ? parseFloatSafe(process.env.ESTIMATED_WAIT_MINUTES_PER_JOB, 8.5)
+        : (fileCfg.queue?.estimatedWaitMinutesPerJob ?? 8.5),
   };
 
   return {
-    paths: { ...paths, ...overrides.paths },
-    telegram: { ...telegram, ...overrides.telegram },
-    agy: { ...agy, ...overrides.agy },
+    paths,
+    telegram: {
+      ...telegram,
+      ...overrides.telegram,
+      adminUserIds: overrides.telegram?.adminUserIds ?? telegram.adminUserIds,
+      masterAdminUserIds: overrides.telegram?.masterAdminUserIds ?? telegram.masterAdminUserIds,
+    },
+    agy: {
+      ...agy,
+      ...overrides.agy,
+      extraFlags: overrides.agy?.extraFlags ?? agy.extraFlags,
+    },
     skills: { ...skills, ...overrides.skills },
     telemetry: { ...telemetry, ...overrides.telemetry },
     queue: { ...queue, ...overrides.queue },

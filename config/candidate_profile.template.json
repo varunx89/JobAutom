@@ -5,18 +5,23 @@
     "first_name": "First",
     "last_name": "Last",
     "gender": "Prefer not to say",
-    "citizenship": "Indian"
+    "citizenship": "Country"
   },
   "contact": {
-    "primary_email": "candidate@example.com",
-    "phone_number": "+919876543210",
-    "whatsapp_number": "+919876543210",
-    "current_city": "Gurugram",
-    "state": "Haryana",
-    "country": "India",
-    "linkedin_url": "https://linkedin.com/in/candidate",
-    "github_url": "https://github.com/candidate",
-    "portfolio_url": "https://candidate.dev"
+    "primary_email": "candidate@example.invalid",
+    "phone_number": "+10000000000",
+    "whatsapp_number": "+10000000000",
+    "current_city": "City",
+    "state": "State",
+    "country": "Country",
+    "linkedin_url": "https://linkedin.example.invalid/in/candidate",
+    "github_url": "https://github.example.invalid/candidate",
+    "portfolio_url": "https://candidate.example.invalid"
+  },
+  "links": {
+    "linkedin": "https://linkedin.example.invalid/in/candidate",
+    "github": "https://github.example.invalid/candidate",
+    "portfolio": "https://candidate.example.invalid"
   },
   "factual_education": [
     {
@@ -73,6 +78,15 @@
     "notice_period_text": "Immediate (0 days)",
     "willing_to_relocate": true,
     "expected_compensation_min_inr": 50000,
-    "work_authorization": "Authorized to work in India"
+    "work_authorization": "Authorized to work"
+  },
+  "default_resume": "swe/baseline.pdf",
+  "role_overrides": {
+    "Data Analyst": {
+      "default_resume": "data_analyst/baseline.pdf",
+      "preferred_template": "data_analytics_v1",
+      "summary_focus": "SQL analytics, Python data pipelines, and KPI reporting",
+      "highlighted_skills": ["Python", "SQL", "PostgreSQL"]
+    }
   }
 }

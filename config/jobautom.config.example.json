@@ -13,18 +13,24 @@
     "solverBotToken": "YOUR_TELEGRAM_SOLVER_BOT_TOKEN_FROM_BOTFATHER",
     "primaryChatId": -1001234567890,
     "solverChatId": -1009876543210,
-    "adminUserIds": [123456789, 987654321]
+    "adminUserIds": [123456789, 987654321],
+    "masterAdminUserIds": [123456789],
+    "pollingTimeoutSec": 20,
+    "perUserRateLimitMax": 10,
+    "perUserRateLimitWindowSec": 60
   },
   "agy": {
     "executablePath": "agy",
     "launchAdapter": "subprocess",
     "defaultModel": "inherit",
     "sessionTimeoutSec": 600,
+    "submitTimeoutSec": 120,
+    "strictSubmissionBoundary": true,
     "extraFlags": []
   },
   "skills": {
-    "agenticleafEndpoint": "http://127.0.0.1:3013",
-    "browserCdpEndpoint": "http://127.0.0.1:9222",
+    "agenticleafEndpoint": "",
+    "browserCdpEndpoint": "",
     "compilerBinPath": "tectonic",
     "maxRepairCycles": 2,
     "gformsInjectionDefenseLevel": "strict"
@@ -38,11 +44,12 @@
     "sensorsSupported": false
   },
   "queue": {
-    "workerInstanceId": "worker-primary-node",
+    "workerInstanceId": "",
     "leaseDurationSec": 900,
     "heartbeatIntervalSec": 15,
     "maxRetries": 2,
-    "maxPendingQueueSize": 100,
-    "staleLeaseThresholdSec": 900
+    "maxPendingQueueSize": 50,
+    "staleLeaseThresholdSec": 900,
+    "estimatedWaitMinutesPerJob": 8.5
   }
 }

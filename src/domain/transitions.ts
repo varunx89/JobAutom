@@ -1,9 +1,9 @@
-import { CanonicalState, type QueueState, isTerminalState } from './states.ts';
+import { CanonicalState, type QueueState } from './states.ts';
 
 /**
  * Deterministic transition rules mapping each state to its permitted target states.
  */
-const ALLOWED_TRANSITIONS: Record<QueueState, ReadonlySet<QueueState>> = {
+export const ALLOWED_TRANSITIONS: Record<QueueState, ReadonlySet<QueueState>> = {
   [CanonicalState.QUEUED]: new Set([
     CanonicalState.PREPARING,
     CanonicalState.ABORTED, // e.g. /cancel while queued
@@ -20,29 +20,37 @@ const ALLOWED_TRANSITIONS: Record<QueueState, ReadonlySet<QueueState>> = {
     CanonicalState.AWAITING_INPUT,
     CanonicalState.FAILED_RETRYABLE,
     CanonicalState.ABORTED,
+    CanonicalState.REJECTED,
   ]),
 
   [CanonicalState.PAUSED_WAITING_VERIFICATION]: new Set([
-    CanonicalState.COMPLETING, // authorized submit confirmed
+    CanonicalState.SUBMITTING, // authorized one-time checkpoint approval (/done)
     CanonicalState.RUNNING, // admin issued /resolve to update fields
     CanonicalState.REJECTED, // admin issued /rejected
-    CanonicalState.SUBMISSION_UNCERTAIN, // crash or network drop during submit attempt
-    CanonicalState.ABORTED, // timeout after 24h
+    CanonicalState.ABORTED, // admin /cancel, /force_unlock, or 24h timeout
   ]),
 
   [CanonicalState.AWAITING_INPUT]: new Set([
     CanonicalState.RUNNING, // input provided
+    CanonicalState.REJECTED, // admin rejected while waiting for input
     CanonicalState.ABORTED, // admin cancelled or timed out
+  ]),
+
+  [CanonicalState.SUBMITTING]: new Set([
+    CanonicalState.COMPLETING, // genuine submission confirmation received
+    CanonicalState.SUBMISSION_UNCERTAIN, // crash, timeout, or ambiguous submit outcome
+    CanonicalState.ABORTED, // explicit pre-submit fail-closed abort (never silent on uncertain)
   ]),
 
   [CanonicalState.COMPLETING]: new Set([
     CanonicalState.DONE, // archive created and verified
-    CanonicalState.ABORTED, // archive integrity failure
+    CanonicalState.SUBMISSION_UNCERTAIN, // post-submit ambiguity during completion
+    CanonicalState.ABORTED, // archive integrity failure / force unlock
   ]),
 
   [CanonicalState.SUBMISSION_UNCERTAIN]: new Set([
-    CanonicalState.COMPLETING, // admin verified external submission succeeded
-    CanonicalState.ABORTED, // admin verified external submission failed
+    CanonicalState.COMPLETING, // admin confirmed external submission succeeded (/confirm_submitted)
+    CanonicalState.ABORTED, // admin confirmed external submission failed (/confirm_not_submitted)
   ]),
 
   [CanonicalState.FAILED_RETRYABLE]: new Set([

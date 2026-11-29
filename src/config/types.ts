@@ -2,6 +2,14 @@
  * JobAutom System Configuration Types
  */
 
+export type DeepPartial<T> = {
+  [P in keyof T]?: T[P] extends Array<infer U>
+    ? Array<U>
+    : T[P] extends object
+      ? DeepPartial<T[P]>
+      : T[P];
+};
+
 export interface SystemPaths {
   jobautomRoot: string;
   dataDir: string;
@@ -13,11 +21,16 @@ export interface SystemPaths {
 }
 
 export interface TelegramConfig {
+  apiBaseUrl?: string;
   ingestionBotToken: string;
   solverBotToken: string;
   primaryChatId: number;
   solverChatId: number;
   adminUserIds: number[];
+  masterAdminUserIds: number[];
+  pollingTimeoutSec?: number;
+  perUserRateLimitMax?: number;
+  perUserRateLimitWindowSec?: number;
 }
 
 export interface AgyCliConfig {
@@ -25,6 +38,8 @@ export interface AgyCliConfig {
   launchAdapter: 'subprocess' | 'fake' | 'ipc';
   defaultModel: string;
   sessionTimeoutSec: number;
+  submitTimeoutSec: number;
+  strictSubmissionBoundary: boolean;
   extraFlags: string[];
 }
 
@@ -37,8 +52,8 @@ export interface SkillsConfig {
 }
 
 export interface TelemetryConfig {
-  provider: 'os_module' | 'procfs' | 'disabled';
-  endpointUrl?: string;
+  provider: 'os_module' | 'procfs' | 'http_daemon' | 'disabled';
+  endpointUrl?: string | null;
   minFreeRamMb: number;
   maxWorkerRssMb: number;
   maxSocTempCelsius: number;
@@ -52,6 +67,7 @@ export interface QueueConfig {
   maxRetries: number;
   maxPendingQueueSize: number;
   staleLeaseThresholdSec: number;
+  estimatedWaitMinutesPerJob: number;
 }
 
 export interface AppConfig {

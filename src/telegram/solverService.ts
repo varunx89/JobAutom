@@ -1,193 +1,1112 @@
+import fs from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
+import type { CanonicalJobPosting } from '../config/schemas.ts';
 import type { AppConfig } from '../config/types.ts';
-import { QueueRepository } from '../db/queueRepo.ts';
+import { recordAuditEvent } from '../db/auditRepo.ts';
+import { ConflictError, QueueRepository, type QueueJobRecord } from '../db/queueRepo.ts';
+import { computeProfileFingerprint, loadCandidateProfile } from '../domain/candidate.ts';
 import { CanonicalState } from '../domain/states.ts';
-import { TelegramBotClient } from './client.ts';
-import type { TelegramMessage } from './types.ts';
-import type { WorkerDaemon } from '../worker/workerDaemon.ts';
+import { ZipPackager } from '../archiver/zipPackager.ts';
+import { WorkspaceManager } from '../worker/workspaceManager.ts';
+import { isReplyTargetNotFoundError, TelegramBotClient } from './client.ts';
+import { escapeHtml, maskPiiValue, scrubCardSecrets } from './cards.ts';
+import { parseSlashCommand } from './parser.ts';
+import type { InlineKeyboardMarkup, TelegramCallbackQuery, TelegramMessage } from './types.ts';
+
+export interface SolverWorkerBridge {
+  approveSubmission?(
+    jobUuid: string,
+    adminId: number,
+    opts?: { checkpointId?: string; approvalNonceHash?: string | null }
+  ): Promise<void>;
+  rejectSubmission?(jobUuid: string, adminId: number, reason: string): Promise<void>;
+  forwardResolveGuidance?(jobUuid: string, instructions: string): Promise<boolean>;
+  cancelActiveSession?(jobUuid: string, reason?: string): Promise<void>;
+  terminateActiveSession?(jobUuid: string, orphanPid?: number | null): Promise<void>;
+  getCheckpointNonceHash?(jobUuid: string, checkpointId: string): string | null;
+}
+
+export interface SolverArchiveBridge {
+  retryArchive?(
+    job: QueueJobRecord
+  ): Promise<{ success: boolean; archivePath?: string; archiveSha256?: string }>;
+  archiveAbortedEvidence?(job: QueueJobRecord, reason: string): Promise<string | null>;
+}
+
+export interface SolverCommandResult {
+  handled: boolean;
+  command?: string;
+  jobUuid?: string;
+  success: boolean;
+  reason?: string;
+  callbackAnswered?: boolean;
+}
+
+const CONTRADICTORY_COMMAND_RE =
+  /(?:^|\s)\/(?:done|rejected|confirm_submitted|confirm_not_submitted|force_unlock|cancel)\b/i;
+
+function safeKillPid(pid: number | null | undefined): void {
+  if (!pid || !Number.isInteger(pid) || pid <= 0 || pid === process.pid) return;
+  try {
+    process.kill(pid, 'SIGTERM');
+  } catch {
+    // process may already have exited
+  }
+}
 
 export class SolverService {
   private db: DatabaseSync;
   private config: AppConfig;
   private queueRepo: QueueRepository;
   private botClient: TelegramBotClient;
-  private workerDaemon?: WorkerDaemon;
+  private workerDaemon?: SolverWorkerBridge;
+  private archiveBridge?: SolverArchiveBridge;
 
   constructor(
     db: DatabaseSync,
     config: AppConfig,
     botClient?: TelegramBotClient,
-    workerDaemon?: WorkerDaemon
+    workerDaemon?: SolverWorkerBridge,
+    archiveBridge?: SolverArchiveBridge
   ) {
     this.db = db;
     this.config = config;
     this.queueRepo = new QueueRepository(db);
-    this.botClient = botClient || new TelegramBotClient(config.telegram.solverBotToken);
+    this.botClient =
+      botClient ||
+      new TelegramBotClient(config.telegram.solverBotToken, undefined, {
+        apiBaseUrl: config.telegram.apiBaseUrl,
+      });
     this.workerDaemon = workerDaemon;
+    this.archiveBridge = archiveBridge;
   }
 
-  setWorkerDaemon(daemon: WorkerDaemon): void {
+  setWorkerDaemon(daemon: SolverWorkerBridge): void {
     this.workerDaemon = daemon;
+  }
+
+  setArchiveBridge(bridge: SolverArchiveBridge): void {
+    this.archiveBridge = bridge;
+  }
+
+  private isAuthorizedAdmin(userId: number): boolean {
+    const admins = this.config.telegram.adminUserIds;
+    return Array.isArray(admins) && admins.length > 0 && userId > 0 && admins.includes(userId);
+  }
+
+  private isMasterAdmin(userId: number): boolean {
+    const masters = this.config.telegram.masterAdminUserIds;
+    return (
+      Array.isArray(masters) &&
+      masters.length > 0 &&
+      userId > 0 &&
+      masters.includes(userId) &&
+      this.isAuthorizedAdmin(userId)
+    );
+  }
+
+  private isAllowedSolverChat(chatId: number): boolean {
+    const solverChat = this.config.telegram.solverChatId;
+    return solverChat !== 0 && chatId === solverChat;
+  }
+
+  private resolveCandidateFingerprint(): string {
+    try {
+      const profile = loadCandidateProfile(this.config.paths.configDir);
+      return computeProfileFingerprint(profile);
+    } catch {
+      return 'default_candidate';
+    }
+  }
+
+  private async sendMessageWithReplyFallback(
+    chatId: number,
+    text: string,
+    replyToMessageId?: number,
+    replyMarkup?: InlineKeyboardMarkup
+  ): Promise<TelegramMessage> {
+    try {
+      return await this.botClient.sendMessage(chatId, text, replyToMessageId, replyMarkup);
+    } catch (err) {
+      if (replyToMessageId && isReplyTargetNotFoundError(err)) {
+        return await this.botClient.sendMessage(chatId, text, undefined, replyMarkup);
+      }
+      throw err;
+    }
+  }
+
+  private logUnauthorizedAttempt(
+    command: string | undefined,
+    senderId: number,
+    chatId: number,
+    reason: string,
+    targetJob?: QueueJobRecord | null
+  ): void {
+    const candidateJob = targetJob ?? this.queueRepo.getActiveJob();
+    if (candidateJob) {
+      try {
+        recordAuditEvent(
+          this.db,
+          candidateJob.job_uuid,
+          candidateJob.status,
+          candidateJob.status,
+          'ADMIN',
+          senderId || null,
+          {
+            event: 'unauthorized_command_attempt',
+            command: command || 'unknown',
+            chatId,
+            reason,
+          }
+        );
+        return;
+      } catch {
+        // Fall through to structured log if FK cannot be satisfied
+      }
+    }
+    console.warn(
+      JSON.stringify({
+        event: 'unauthorized_command_attempt',
+        command: command || 'unknown',
+        senderId,
+        chatId,
+        reason,
+        ts: new Date().toISOString(),
+      })
+    );
+  }
+
+  private resolveTargetJob(
+    explicitArg?: string,
+    replyText?: string
+  ): { job: QueueJobRecord | null; error?: string } {
+    if (explicitArg && (/^#?JOB-/i.test(explicitArg) || /^[0-9a-f]{8}(?:-[0-9a-f-]{4,})?$/i.test(explicitArg))) {
+      const shortId = explicitArg.replace(/^#?JOB-/i, '').trim();
+      if (!shortId || !/^[0-9a-f-]{4,}$/i.test(shortId)) {
+        return { job: null, error: 'Invalid ticket ID format. Expected #JOB-<hex-prefix>.' };
+      }
+      try {
+        const found = this.queueRepo.getByShortUuid(shortId);
+        if (!found) {
+          return { job: null, error: `No job found matching #JOB-${shortId}.` };
+        }
+        return { job: found };
+      } catch (err: any) {
+        if (err instanceof ConflictError) {
+          return { job: null, error: err.message };
+        }
+        return { job: null, error: err?.message || 'Failed to resolve ticket ID' };
+      }
+    }
+
+    if (replyText) {
+      const bareMatch = replyText.match(/#JOB-([^\s<>"')]*)/i);
+      if (bareMatch) {
+        const candidatePrefix = bareMatch[1].trim();
+        if (!/^[0-9a-f-]{4,}$/i.test(candidatePrefix)) {
+          return { job: null, error: 'Invalid ticket ID in replied message.' };
+        }
+        try {
+          const found = this.queueRepo.getByShortUuid(candidatePrefix);
+          if (found) return { job: found };
+        } catch (err: any) {
+          return { job: null, error: err?.message || 'Ambiguous ticket ID in reply' };
+        }
+      }
+    }
+
+    return { job: this.queueRepo.getActiveJob() };
+  }
+
+  private extractCheckpointFromText(text?: string): string | undefined {
+    if (!text) return undefined;
+    const m = text.match(/Checkpoint:\s*([A-Za-z0-9._:-]+)/i);
+    return m ? m[1] : undefined;
+  }
+
+  private async archiveAbortedIfWorkspaceExists(job: QueueJobRecord, reason: string): Promise<void> {
+    if (this.archiveBridge?.archiveAbortedEvidence) {
+      await this.archiveBridge.archiveAbortedEvidence(job, reason).catch(() => null);
+    }
+    const wm = new WorkspaceManager(this.config.paths.workspaceRoot);
+    const paths = wm.getWorkspacePaths(job.job_uuid);
+    if (fs.existsSync(paths.workspaceDir)) {
+      try {
+        const abortedDir = `${this.config.paths.archiveDir}/aborted`;
+        if (!fs.existsSync(abortedDir)) {
+          fs.mkdirSync(abortedDir, { recursive: true, mode: 0o700 });
+        }
+        const evidenceZipPath = `${abortedDir}/${new Date().toISOString().slice(0, 10)}_${job.job_uuid.slice(0, 8)}_evidence.zip`;
+        if (!fs.existsSync(evidenceZipPath)) {
+          const { buildZipBuffer } = await import('../archiver/zipPackager.ts');
+          const entries = new Map<string, Buffer>();
+          entries.set(
+            'abort_reason.json',
+            Buffer.from(
+              JSON.stringify(
+                { job_uuid: job.job_uuid, status: job.status, reason, recorded_at: new Date().toISOString() },
+                null,
+                2
+              ),
+              'utf8'
+            )
+          );
+          if (fs.existsSync(paths.stdoutLogPath)) {
+            entries.set('logs/agy_stdout.log', fs.readFileSync(paths.stdoutLogPath));
+          }
+          if (fs.existsSync(paths.stderrLogPath)) {
+            entries.set('logs/agy_stderr.log', fs.readFileSync(paths.stderrLogPath));
+          }
+          const zipBuf = buildZipBuffer(entries);
+          fs.writeFileSync(evidenceZipPath, zipBuf, { mode: 0o600 });
+        }
+      } catch {
+        // best-effort evidence archival
+      }
+      wm.cleanupWorkspace(job.job_uuid);
+    }
+  }
+
+  async handleCallbackQuery(cb: TelegramCallbackQuery): Promise<SolverCommandResult> {
+    const chatId = cb.message?.chat.id ?? 0;
+    const senderId = cb.from?.id ?? 0;
+    const senderUsername = cb.from?.username || cb.from?.first_name || 'Admin';
+    const data = cb.data || '';
+
+    const answer = async (text?: string, showAlert?: boolean): Promise<void> => {
+      await this.botClient.answerCallbackQuery(cb.id, text, showAlert).catch(() => false);
+    };
+
+    const parts = data.split(':');
+    const action = parts[0];
+    const shortUuid = parts[1];
+    const checkpointId = parts.length > 2 ? parts.slice(2).join(':') : undefined;
+
+    if (!this.isAllowedSolverChat(chatId) || !this.isAuthorizedAdmin(senderId)) {
+      this.logUnauthorizedAttempt(`cb:${action}`, senderId, chatId, 'Unauthorized callback in Solver');
+      await answer();
+      return { handled: true, command: `cb:${action}`, success: false, reason: 'Unauthorized', callbackAnswered: true };
+    }
+
+    if (!shortUuid || !/^[0-9a-f-]{4,}$/i.test(shortUuid)) {
+      await answer('Invalid ticket reference');
+      return { handled: true, command: `cb:${action}`, success: false, reason: 'Invalid ticket ID', callbackAnswered: true };
+    }
+
+    let targetJob: QueueJobRecord | null = null;
+    try {
+      targetJob = this.queueRepo.getByShortUuid(shortUuid);
+    } catch (err: any) {
+      await answer(err?.message || 'Ambiguous ticket reference');
+      return { handled: true, command: `cb:${action}`, success: false, reason: 'Ambiguous ticket ID', callbackAnswered: true };
+    }
+
+    if (!targetJob) {
+      await answer('Job not found');
+      return { handled: true, command: `cb:${action}`, success: false, reason: 'Job not found', callbackAnswered: true };
+    }
+
+    const msgId = cb.message?.message_id;
+
+    if (action === 'approve' || action === 'done') {
+      const res = await this.executeDone(targetJob, senderId, senderUsername, chatId, msgId, checkpointId, msgId);
+      await answer(res.success ? 'Submission authorized' : res.reason || 'Authorization rejected');
+      return { ...res, callbackAnswered: true };
+    }
+
+    if (action === 'reject') {
+      if (checkpointId && targetJob.checkpoint_id && targetJob.checkpoint_id !== checkpointId) {
+        await answer('Stale checkpoint');
+        return {
+          handled: true,
+          command: '/rejected',
+          jobUuid: targetJob.job_uuid,
+          success: false,
+          reason: 'Checkpoint mismatch on reject callback',
+          callbackAnswered: true,
+        };
+      }
+      const res = await this.executeRejected(
+        targetJob,
+        senderId,
+        senderUsername,
+        chatId,
+        msgId,
+        'Rejected via inline Solver button'
+      );
+      await answer(res.success ? 'Application rejected' : res.reason || 'Reject failed');
+      return { ...res, callbackAnswered: true };
+    }
+
+    if (action === 'resolve') {
+      await answer('Reply with /resolve instructions');
+      await this.sendMessageWithReplyFallback(
+        chatId,
+        `✏️ Reply with <code>/resolve #JOB-${escapeHtml(targetJob.job_uuid.slice(0, 8))} &lt;instructions&gt;</code> to adjust fields.`,
+        msgId
+      );
+      return { handled: true, command: '/resolve', jobUuid: targetJob.job_uuid, success: true, callbackAnswered: true };
+    }
+
+    if (action === 'inspect') {
+      const res = await this.executeInspect(targetJob, chatId, msgId);
+      await answer('Inspection posted');
+      return { ...res, callbackAnswered: true };
+    }
+
+    if (action === 'confirm_submitted') {
+      const res = await this.executeConfirmSubmitted(targetJob, senderId, senderUsername, chatId, msgId);
+      await answer(res.success ? 'Confirmed submitted' : res.reason || 'Failed');
+      return { ...res, callbackAnswered: true };
+    }
+
+    if (action === 'confirm_not_submitted') {
+      const res = await this.executeConfirmNotSubmitted(targetJob, senderId, senderUsername, chatId, msgId);
+      await answer(res.success ? 'Confirmed not submitted' : res.reason || 'Failed');
+      return { ...res, callbackAnswered: true };
+    }
+
+    if (action === 'retry_archive') {
+      const res = await this.executeRetryArchive(targetJob, chatId, msgId);
+      await answer(res.success ? 'Archive retried' : res.reason || 'Archive retry failed');
+      return { ...res, callbackAnswered: true };
+    }
+
+    await answer('Unknown action');
+    return { handled: false, success: false, callbackAnswered: true };
   }
 
   /**
    * Handles incoming administrative command in the Solver Telegram Group.
    */
-  async handleSolverMessage(msg: TelegramMessage): Promise<{
-    handled: boolean;
-    command?: string;
-    jobUuid?: string;
-    success: boolean;
-    reason?: string;
-  }> {
+  async handleSolverMessage(msg: TelegramMessage): Promise<SolverCommandResult> {
     const text = msg.text?.trim() || '';
     const senderId = msg.from?.id || 0;
     const senderUsername = msg.from?.username || msg.from?.first_name || 'Admin';
     const chatId = msg.chat.id;
 
-    // RBAC whitelist check: Only authorized admins can execute Solver commands
-    if (this.config.telegram.adminUserIds.length > 0 && !this.config.telegram.adminUserIds.includes(senderId)) {
-      await this.botClient.sendMessage(chatId, '⛔ <b>Unauthorized:</b> You do not have administrator permissions.', msg.message_id);
-      return { handled: true, success: false, reason: 'Unauthorized user' };
-    }
-
-    if (!text.startsWith('/')) {
+    const parsedSlash = parseSlashCommand(text);
+    if (!parsedSlash) {
       return { handled: false, success: false };
     }
 
-    const tokens = text.split(/\s+/);
-    const command = tokens[0].toLowerCase();
-    const arg = tokens[1]; // optional ticket reference e.g. #JOB-a1b2c3d4 or a1b2c3d4
+    const command = parsedSlash.command === '/review' ? '/resolve' : parsedSlash.command;
 
-    // Resolve target job UUID: from command arg, reply-to text, or active job
-    let targetJob = this.resolveTargetJob(arg, msg.reply_to_message?.text || msg.reply_to_message?.caption);
-
-    if (command === '/inspect') {
-      if (!targetJob) {
-        await this.botClient.sendMessage(chatId, '⚠️ No active job to inspect. Specify ticket e.g. <code>/inspect #JOB-1234abcd</code>.', msg.message_id);
-        return { handled: true, command: '/inspect', success: false };
-      }
-      const debugInfo = [
-        `🔍 <b>JOB INSPECTION:</b> <code>#JOB-${targetJob.job_uuid.slice(0, 8)}</code>`,
-        `• <b>Company:</b> ${targetJob.company_name}`,
-        `• <b>Role:</b> ${targetJob.role_title}`,
-        `• <b>Status:</b> <code>${targetJob.status}</code>`,
-        `• <b>Leased By:</b> <code>${targetJob.leased_by_worker || 'None'}</code>`,
-        `• <b>Retries:</b> ${targetJob.retry_count}/${targetJob.max_retries}`,
-        `• <b>Workspace:</b> <code>${targetJob.workspace_dir || 'None'}</code>`,
-      ].join('\n');
-      await this.botClient.sendMessage(chatId, debugInfo, msg.message_id);
-      return { handled: true, command: '/inspect', jobUuid: targetJob.job_uuid, success: true };
+    // 1. Fail-closed Chat Binding & RBAC check: silent ignore + conditional audit log
+    if (!this.isAllowedSolverChat(chatId)) {
+      this.logUnauthorizedAttempt(command, senderId, chatId, 'Wrong chat ID for Solver command');
+      return { handled: true, command, success: false, reason: 'Unauthorized chat' };
     }
 
+    if (!this.isAuthorizedAdmin(senderId)) {
+      this.logUnauthorizedAttempt(command, senderId, chatId, 'Unauthorized user ID for Solver command');
+      return { handled: true, command, success: false, reason: 'Unauthorized user' };
+    }
+
+    const argsTokens = parsedSlash.argsText ? parsedSlash.argsText.split(/\s+/).filter(Boolean) : [];
+    const firstArg = argsTokens[0];
+    const hasExplicitTicketArg = Boolean(
+      firstArg && (/^#?JOB-/i.test(firstArg) || /^[0-9a-f]{8}(?:-[0-9a-f-]{4,})?$/i.test(firstArg))
+    );
+    const remainingArgs = (hasExplicitTicketArg ? argsTokens.slice(1) : argsTokens).join(' ').trim();
+
     if (command === '/force_unlock') {
+      if (!this.isMasterAdmin(senderId)) {
+        this.logUnauthorizedAttempt(
+          command,
+          senderId,
+          chatId,
+          'Non-master admin attempted /force_unlock'
+        );
+        await this.sendMessageWithReplyFallback(
+          chatId,
+          '⛔ <b>Master Admin Required:</b> Only configured master administrators may run <code>/force_unlock</code>.',
+          msg.message_id
+        );
+        return { handled: true, command, success: false, reason: 'Master admin required' };
+      }
+
       const active = this.queueRepo.getActiveJob();
       if (!active) {
-        await this.botClient.sendMessage(chatId, 'ℹ️ No active locking job found in queue.', msg.message_id);
-        return { handled: true, command: '/force_unlock', success: true };
+        await this.sendMessageWithReplyFallback(chatId, 'ℹ️ No active locking job found in queue.', msg.message_id);
+        return { handled: true, command, success: true };
       }
-      this.queueRepo.forceUnlock(active.job_uuid, senderId, 'Emergency /force_unlock issued by admin');
-      await this.botClient.sendMessage(chatId, `🔓 <b>Queue Unlocked:</b> Stuck job <code>#JOB-${active.job_uuid.slice(0, 8)}</code> aborted and mutex released.`, msg.message_id);
-      return { handled: true, command: '/force_unlock', jobUuid: active.job_uuid, success: true };
+
+      const ackUncertain = /\b--ack-uncertain\b/i.test(parsedSlash.argsText);
+      const reasonText =
+        parsedSlash.argsText.replace(/--ack-uncertain/gi, '').trim() ||
+        'Emergency /force_unlock issued by master admin';
+
+      try {
+        const res = this.queueRepo.forceUnlock(active.job_uuid, senderId, reasonText, { ackUncertain });
+        if (this.workerDaemon?.terminateActiveSession) {
+          await this.workerDaemon.terminateActiveSession(active.job_uuid, res.orphanPid);
+        } else {
+          safeKillPid(res.orphanPid);
+        }
+        await this.sendMessageWithReplyFallback(
+          chatId,
+          `🔓 <b>Queue Unlocked:</b> Job <code>#JOB-${escapeHtml(active.job_uuid.slice(0, 8))}</code> transitioned to <code>${escapeHtml(res.status)}</code> and mutex released.`,
+          msg.message_id
+        );
+        return { handled: true, command, jobUuid: active.job_uuid, success: true };
+      } catch (err: any) {
+        await this.sendMessageWithReplyFallback(
+          chatId,
+          `⚠️ <b>Force Unlock Refused:</b> ${escapeHtml(err?.message || String(err))}`,
+          msg.message_id
+        );
+        return {
+          handled: true,
+          command,
+          jobUuid: active.job_uuid,
+          success: false,
+          reason: err?.message || 'Force unlock refused',
+        };
+      }
+    }
+
+    const replyText = msg.reply_to_message?.text || msg.reply_to_message?.caption;
+    const { job: targetJob, error: resolveError } = this.resolveTargetJob(
+      hasExplicitTicketArg ? firstArg : undefined,
+      replyText
+    );
+
+    if (resolveError) {
+      await this.sendMessageWithReplyFallback(chatId, `⚠️ <b>Error:</b> ${escapeHtml(resolveError)}`, msg.message_id);
+      return { handled: true, command, success: false, reason: resolveError };
     }
 
     if (!targetJob) {
-      await this.botClient.sendMessage(
+      await this.sendMessageWithReplyFallback(
         chatId,
         '⚠️ <b>Error:</b> Could not match command to an active job. Reply to the verification card or include <code>#JOB-&lt;id&gt;</code>.',
         msg.message_id
       );
-      return { handled: true, success: false, reason: 'Job unresolvable' };
+      return { handled: true, command, success: false, reason: 'Job unresolvable' };
     }
 
-    // Human Gate Actions
+    if (command === '/inspect') {
+      return this.executeInspect(targetJob, chatId, msg.message_id);
+    }
+
     if (command === '/done') {
-      if (targetJob.status !== CanonicalState.PAUSED_WAITING_VERIFICATION && targetJob.status !== CanonicalState.SUBMISSION_UNCERTAIN) {
-        await this.botClient.sendMessage(
-          chatId,
-          `⚠️ Job is in state <code>${targetJob.status}</code>, cannot authorize submit. Must be in <code>PAUSED_WAITING_VERIFICATION</code> or <code>SUBMISSION_UNCERTAIN</code>.`,
-          msg.message_id
-        );
-        return { handled: true, command: '/done', jobUuid: targetJob.job_uuid, success: false };
-      }
-
-      if (this.workerDaemon) {
-        await this.workerDaemon.approveSubmission(targetJob.job_uuid, senderId);
-      } else {
-        this.queueRepo.transition(targetJob.job_uuid, CanonicalState.COMPLETING, 'ADMIN', senderId, {
-          command: '/done',
-          adminUsername: senderUsername,
-          submissionIntent: true,
-        });
-      }
-
-      await this.botClient.sendMessage(
+      const replyCheckpoint = this.extractCheckpointFromText(replyText);
+      return this.executeDone(
+        targetJob,
+        senderId,
+        senderUsername,
         chatId,
-        `✅ <b>Submission Authorized:</b> Permission granted by @${senderUsername} for <code>#JOB-${targetJob.job_uuid.slice(0, 8)}</code> (${targetJob.company_name}). Finalizing...`,
-        msg.message_id
+        msg.message_id,
+        replyCheckpoint ?? targetJob.checkpoint_id ?? undefined,
+        msg.reply_to_message?.message_id
       );
-      return { handled: true, command: '/done', jobUuid: targetJob.job_uuid, success: true };
+    }
+
+    if (command === '/confirm_submitted') {
+      return this.executeConfirmSubmitted(
+        targetJob,
+        senderId,
+        senderUsername,
+        chatId,
+        msg.message_id,
+        remainingArgs || undefined
+      );
+    }
+
+    if (command === '/confirm_not_submitted') {
+      return this.executeConfirmNotSubmitted(
+        targetJob,
+        senderId,
+        senderUsername,
+        chatId,
+        msg.message_id,
+        remainingArgs || undefined
+      );
     }
 
     if (command === '/rejected') {
-      const reason = tokens.slice(arg?.startsWith('#JOB-') ? 2 : 1).join(' ') || 'Rejected by administrator';
-
-      if (this.workerDaemon) {
-        await this.workerDaemon.rejectSubmission(targetJob.job_uuid, senderId, reason);
-      } else {
-        this.queueRepo.transition(targetJob.job_uuid, CanonicalState.REJECTED, 'ADMIN', senderId, {
-          command: '/rejected',
-          adminUsername: senderUsername,
-          notes: reason,
-        });
-      }
-
-      await this.botClient.sendMessage(
+      return this.executeRejected(
+        targetJob,
+        senderId,
+        senderUsername,
         chatId,
-        `❌ <b>Application Rejected:</b> Job <code>#JOB-${targetJob.job_uuid.slice(0, 8)}</code> rejected by @${senderUsername}. Reason: <i>${reason}</i>. Queue lock released.`,
-        msg.message_id
+        msg.message_id,
+        remainingArgs || 'Rejected by administrator'
       );
-      return { handled: true, command: '/rejected', jobUuid: targetJob.job_uuid, success: true };
     }
 
     if (command === '/resolve') {
-      const notes = tokens.slice(arg?.startsWith('#JOB-') ? 2 : 1).join(' ');
-      this.queueRepo.transition(targetJob.job_uuid, CanonicalState.RUNNING, 'ADMIN', senderId, {
-        command: '/resolve',
-        adminUsername: senderUsername,
-        notes,
-      });
-
-      await this.botClient.sendMessage(
+      return this.executeResolve(
+        targetJob,
+        senderId,
+        senderUsername,
         chatId,
-        `✏️ <b>Instructions Injected:</b> Guidance applied for <code>#JOB-${targetJob.job_uuid.slice(0, 8)}</code>. Agent will adjust fields and capture fresh screenshot.`,
+        msg.message_id,
+        remainingArgs
+      );
+    }
+
+    if (command === '/cancel') {
+      const res = this.queueRepo.cancelJob({
+        jobUuid: targetJob.job_uuid,
+        reason: remainingArgs || 'Cancelled by administrator via Solver /cancel',
+        operatorId: senderId,
+        actor: 'ADMIN',
+        allowActive: true,
+      });
+      if (!res.cancelled) {
+        await this.sendMessageWithReplyFallback(
+          chatId,
+          `⚠️ Cannot cancel <code>#JOB-${escapeHtml(targetJob.job_uuid.slice(0, 8))}</code> in state <code>${escapeHtml(targetJob.status)}</code>.`,
+          msg.message_id
+        );
+        return {
+          handled: true,
+          command,
+          jobUuid: targetJob.job_uuid,
+          success: false,
+          reason: `Cannot cancel job in state ${targetJob.status}`,
+        };
+      }
+      if (this.workerDaemon?.cancelActiveSession) {
+        await this.workerDaemon.cancelActiveSession(targetJob.job_uuid, remainingArgs);
+      } else if (this.workerDaemon?.terminateActiveSession) {
+        await this.workerDaemon.terminateActiveSession(targetJob.job_uuid, res.orphanPid);
+      } else {
+        safeKillPid(res.orphanPid);
+      }
+      await this.sendMessageWithReplyFallback(
+        chatId,
+        `🚫 <b>Job Cancelled:</b> <code>#JOB-${escapeHtml(targetJob.job_uuid.slice(0, 8))}</code> aborted by @${escapeHtml(senderUsername)}.`,
         msg.message_id
       );
-      return { handled: true, command: '/resolve', jobUuid: targetJob.job_uuid, success: true };
+      return { handled: true, command, jobUuid: targetJob.job_uuid, success: true };
+    }
+
+    if (command === '/retry_archive') {
+      return this.executeRetryArchive(targetJob, chatId, msg.message_id);
     }
 
     return { handled: false, success: false };
   }
 
-  private resolveTargetJob(arg?: string, replyText?: string): any {
-    // Check explicit ticket argument
-    if (arg && arg.includes('#JOB-')) {
-      const shortId = arg.replace(/.*#JOB-/, '').trim();
-      const all = this.queueRepo.listJobs(100);
-      return all.find((j) => j.job_uuid.startsWith(shortId)) || null;
+  private async executeInspect(
+    targetJob: QueueJobRecord,
+    chatId: number,
+    replyToMessageId?: number
+  ): Promise<SolverCommandResult> {
+    const safeError = targetJob.error_reason ? maskPiiValue('error', targetJob.error_reason) : 'None';
+    const debugInfo = [
+      `🔍 <b>JOB INSPECTION:</b> <code>#JOB-${escapeHtml(targetJob.job_uuid.slice(0, 8))}</code>`,
+      `• <b>Company:</b> ${escapeHtml(scrubCardSecrets(targetJob.company_name))}`,
+      `• <b>Role:</b> ${escapeHtml(scrubCardSecrets(targetJob.role_title))}`,
+      `• <b>Status:</b> <code>${escapeHtml(targetJob.status)}</code>`,
+      `• <b>Leased By:</b> <code>${escapeHtml(targetJob.leased_by_worker || 'None')}</code>`,
+      `• <b>Retries:</b> ${targetJob.retry_count}/${targetJob.max_retries}`,
+      `• <b>Checkpoint:</b> <code>${escapeHtml(targetJob.checkpoint_id || 'None')}</code>`,
+      `• <b>Workspace:</b> <code>${escapeHtml(targetJob.workspace_dir || 'None')}</code>`,
+      `• <b>Last Error:</b> <code>${escapeHtml(safeError)}</code>`,
+    ].join('\n');
+
+    await this.sendMessageWithReplyFallback(chatId, debugInfo, replyToMessageId);
+    return { handled: true, command: '/inspect', jobUuid: targetJob.job_uuid, success: true };
+  }
+
+  private async executeDone(
+    targetJob: QueueJobRecord,
+    senderId: number,
+    senderUsername: string,
+    chatId: number,
+    replyToMessageId?: number,
+    providedCheckpointId?: string,
+    repliedSolverMessageId?: number
+  ): Promise<SolverCommandResult> {
+    if (targetJob.status === CanonicalState.SUBMISSION_UNCERTAIN) {
+      await this.sendMessageWithReplyFallback(
+        chatId,
+        `⚠️ Job <code>#JOB-${escapeHtml(targetJob.job_uuid.slice(0, 8))}</code> is in <code>SUBMISSION_UNCERTAIN</code>. Use <code>/confirm_submitted</code> or <code>/confirm_not_submitted</code> instead of <code>/done</code>.`,
+        replyToMessageId
+      );
+      return {
+        handled: true,
+        command: '/done',
+        jobUuid: targetJob.job_uuid,
+        success: false,
+        reason: 'Cannot use /done on SUBMISSION_UNCERTAIN',
+      };
     }
 
-    // Check reply message text
-    if (replyText && replyText.includes('#JOB-')) {
-      const match = replyText.match(/#JOB-([a-f0-9]{8})/i);
-      if (match) {
-        const shortId = match[1];
-        const all = this.queueRepo.listJobs(100);
-        return all.find((j) => j.job_uuid.startsWith(shortId)) || null;
+    if (targetJob.status !== CanonicalState.PAUSED_WAITING_VERIFICATION) {
+      await this.sendMessageWithReplyFallback(
+        chatId,
+        `⚠️ Job is in state <code>${escapeHtml(targetJob.status)}</code>, cannot authorize submit. Must be in <code>PAUSED_WAITING_VERIFICATION</code>.`,
+        replyToMessageId
+      );
+      return {
+        handled: true,
+        command: '/done',
+        jobUuid: targetJob.job_uuid,
+        success: false,
+        reason: `Invalid state ${targetJob.status} for /done`,
+      };
+    }
+
+    if (
+      repliedSolverMessageId !== undefined &&
+      targetJob.solver_message_id !== null &&
+      repliedSolverMessageId !== targetJob.solver_message_id
+    ) {
+      await this.sendMessageWithReplyFallback(
+        chatId,
+        '⚠️ <b>Stale Card Reply:</b> Reply to the latest verification card for this job.',
+        replyToMessageId
+      );
+      return {
+        handled: true,
+        command: '/done',
+        jobUuid: targetJob.job_uuid,
+        success: false,
+        reason: 'Stale solver_message_id',
+      };
+    }
+
+    const expectedCheckpoint = targetJob.checkpoint_id;
+    const effectiveCheckpoint = providedCheckpointId ?? expectedCheckpoint ?? undefined;
+    if (!expectedCheckpoint || !effectiveCheckpoint || effectiveCheckpoint !== expectedCheckpoint) {
+      await this.sendMessageWithReplyFallback(
+        chatId,
+        `⚠️ <b>Checkpoint Mismatch:</b> Approval rejected for <code>#JOB-${escapeHtml(targetJob.job_uuid.slice(0, 8))}</code>.`,
+        replyToMessageId
+      );
+      return {
+        handled: true,
+        command: '/done',
+        jobUuid: targetJob.job_uuid,
+        success: false,
+        reason: 'Checkpoint mismatch',
+      };
+    }
+
+    const approvalNonceHash =
+      targetJob.approval_nonce_hash !== null
+        ? (this.workerDaemon?.getCheckpointNonceHash?.(targetJob.job_uuid, expectedCheckpoint) ??
+          targetJob.approval_nonce_hash)
+        : undefined;
+
+    try {
+      this.queueRepo.authorizeAndStartSubmission({
+        jobUuid: targetJob.job_uuid,
+        checkpointId: effectiveCheckpoint,
+        approvalNonceHash,
+        approvedBy: senderId,
+        adminUsername: senderUsername,
+        solverMessageId: targetJob.solver_message_id,
+      });
+    } catch (err: any) {
+      await this.sendMessageWithReplyFallback(
+        chatId,
+        `⚠️ <b>Authorization Rejected:</b> ${escapeHtml(err?.message || String(err))}`,
+        replyToMessageId
+      );
+      return {
+        handled: true,
+        command: '/done',
+        jobUuid: targetJob.job_uuid,
+        success: false,
+        reason: err?.message || 'Authorization conflict',
+      };
+    }
+
+    if (this.workerDaemon?.approveSubmission) {
+      try {
+        await this.workerDaemon.approveSubmission(targetJob.job_uuid, senderId, {
+          checkpointId: effectiveCheckpoint,
+          approvalNonceHash,
+        });
+      } catch (err: any) {
+        // Because submission_intent_at is already durably persisted, mark SUBMISSION_UNCERTAIN rather than rolling back!
+        const current = this.queueRepo.getByUuid(targetJob.job_uuid);
+        if (current?.status === CanonicalState.SUBMITTING) {
+          this.queueRepo.markSubmissionUncertain({
+            jobUuid: targetJob.job_uuid,
+            actor: 'SYSTEM',
+            reason: `Worker dispatch error after submission intent: ${err?.message || String(err)}`,
+          });
+        }
+        await this.sendMessageWithReplyFallback(
+          chatId,
+          `🚨 <b>Submission Outcome Uncertain:</b> Dispatch error after authorization for <code>#JOB-${escapeHtml(targetJob.job_uuid.slice(0, 8))}</code>: ${escapeHtml(err?.message || String(err))}. Verify portal and run <code>/confirm_submitted</code> or <code>/confirm_not_submitted</code>.`,
+          replyToMessageId
+        );
+        return {
+          handled: true,
+          command: '/done',
+          jobUuid: targetJob.job_uuid,
+          success: false,
+          reason: err?.message || 'Worker approval dispatch failed',
+        };
       }
     }
 
-    // Default to currently active job holding queue lock
-    return this.queueRepo.getActiveJob();
+    await this.sendMessageWithReplyFallback(
+      chatId,
+      `✅ <b>Submission Authorized:</b> Permission granted by @${escapeHtml(senderUsername)} for <code>#JOB-${escapeHtml(targetJob.job_uuid.slice(0, 8))}</code> (${escapeHtml(scrubCardSecrets(targetJob.company_name))}). Submitting...`,
+      replyToMessageId
+    );
+    return { handled: true, command: '/done', jobUuid: targetJob.job_uuid, success: true };
+  }
+
+  private async executeConfirmSubmitted(
+    targetJob: QueueJobRecord,
+    senderId: number,
+    senderUsername: string,
+    chatId: number,
+    replyToMessageId?: number,
+    notes?: string
+  ): Promise<SolverCommandResult> {
+    if (targetJob.status !== CanonicalState.SUBMISSION_UNCERTAIN) {
+      await this.sendMessageWithReplyFallback(
+        chatId,
+        `⚠️ Job <code>#JOB-${escapeHtml(targetJob.job_uuid.slice(0, 8))}</code> is in <code>${escapeHtml(targetJob.status)}</code>, not <code>SUBMISSION_UNCERTAIN</code>.`,
+        replyToMessageId
+      );
+      return {
+        handled: true,
+        command: '/confirm_submitted',
+        jobUuid: targetJob.job_uuid,
+        success: false,
+        reason: `Job not in SUBMISSION_UNCERTAIN (${targetJob.status})`,
+      };
+    }
+
+    let updated: QueueJobRecord;
+    try {
+      updated = this.queueRepo.resolveUncertainOutcome({
+        jobUuid: targetJob.job_uuid,
+        outcome: 'confirmed_submitted',
+        adminId: senderId,
+        adminUsername: senderUsername,
+        notes: notes || 'Admin confirmed external submission succeeded',
+        candidateFingerprint: this.resolveCandidateFingerprint(),
+      });
+    } catch (err: any) {
+      await this.sendMessageWithReplyFallback(
+        chatId,
+        `⚠️ <b>Confirmation Failed:</b> ${escapeHtml(err?.message || String(err))}`,
+        replyToMessageId
+      );
+      return {
+        handled: true,
+        command: '/confirm_submitted',
+        jobUuid: targetJob.job_uuid,
+        success: false,
+        reason: err?.message || 'Confirm submitted conflict',
+      };
+    }
+
+    await this.sendMessageWithReplyFallback(
+      chatId,
+      `✅ <b>Submission Confirmed:</b> <code>#JOB-${escapeHtml(updated.job_uuid.slice(0, 8))}</code> transitioned to <code>COMPLETING</code> and recorded in submission ledger.`,
+      replyToMessageId
+    );
+    return { handled: true, command: '/confirm_submitted', jobUuid: updated.job_uuid, success: true };
+  }
+
+  private async executeConfirmNotSubmitted(
+    targetJob: QueueJobRecord,
+    senderId: number,
+    senderUsername: string,
+    chatId: number,
+    replyToMessageId?: number,
+    notes?: string
+  ): Promise<SolverCommandResult> {
+    if (targetJob.status !== CanonicalState.SUBMISSION_UNCERTAIN) {
+      await this.sendMessageWithReplyFallback(
+        chatId,
+        `⚠️ Job <code>#JOB-${escapeHtml(targetJob.job_uuid.slice(0, 8))}</code> is in <code>${escapeHtml(targetJob.status)}</code>, not <code>SUBMISSION_UNCERTAIN</code>.`,
+        replyToMessageId
+      );
+      return {
+        handled: true,
+        command: '/confirm_not_submitted',
+        jobUuid: targetJob.job_uuid,
+        success: false,
+        reason: `Job not in SUBMISSION_UNCERTAIN (${targetJob.status})`,
+      };
+    }
+
+    const reason = notes || 'Admin confirmed external submission did not occur';
+    let updated: QueueJobRecord;
+    try {
+      updated = this.queueRepo.resolveUncertainOutcome({
+        jobUuid: targetJob.job_uuid,
+        outcome: 'confirmed_not_submitted',
+        adminId: senderId,
+        adminUsername: senderUsername,
+        notes: reason,
+      });
+    } catch (err: any) {
+      await this.sendMessageWithReplyFallback(
+        chatId,
+        `⚠️ <b>Confirmation Failed:</b> ${escapeHtml(err?.message || String(err))}`,
+        replyToMessageId
+      );
+      return {
+        handled: true,
+        command: '/confirm_not_submitted',
+        jobUuid: targetJob.job_uuid,
+        success: false,
+        reason: err?.message || 'Confirm not submitted conflict',
+      };
+    }
+
+    await this.archiveAbortedIfWorkspaceExists(updated, reason);
+
+    await this.sendMessageWithReplyFallback(
+      chatId,
+      `🚫 <b>Confirmed Not Submitted:</b> <code>#JOB-${escapeHtml(updated.job_uuid.slice(0, 8))}</code> transitioned to <code>ABORTED</code> and queue lock released.`,
+      replyToMessageId
+    );
+    return { handled: true, command: '/confirm_not_submitted', jobUuid: updated.job_uuid, success: true };
+  }
+
+  private async executeRejected(
+    targetJob: QueueJobRecord,
+    senderId: number,
+    senderUsername: string,
+    chatId: number,
+    replyToMessageId?: number,
+    reason: string = 'Rejected by administrator'
+  ): Promise<SolverCommandResult> {
+    if (
+      targetJob.status === CanonicalState.SUBMISSION_UNCERTAIN ||
+      targetJob.status === CanonicalState.SUBMITTING ||
+      targetJob.status === CanonicalState.COMPLETING ||
+      targetJob.status === CanonicalState.DONE ||
+      targetJob.status === CanonicalState.REJECTED ||
+      targetJob.status === CanonicalState.ABORTED
+    ) {
+      await this.sendMessageWithReplyFallback(
+        chatId,
+        `⚠️ Cannot reject job <code>#JOB-${escapeHtml(targetJob.job_uuid.slice(0, 8))}</code> in state <code>${escapeHtml(targetJob.status)}</code>.`,
+        replyToMessageId
+      );
+      return {
+        handled: true,
+        command: '/rejected',
+        jobUuid: targetJob.job_uuid,
+        success: false,
+        reason: `Cannot reject job in state ${targetJob.status}`,
+      };
+    }
+
+    let updated: QueueJobRecord;
+    try {
+      updated = this.queueRepo.transition({
+        jobUuid: targetJob.job_uuid,
+        fromStatus: targetJob.status,
+        toStatus: CanonicalState.REJECTED,
+        actor: 'ADMIN',
+        operatorId: senderId,
+        reason,
+        patch: {
+          command: '/rejected',
+          adminUsername: senderUsername,
+          notes: reason,
+        },
+      });
+    } catch (err: any) {
+      await this.sendMessageWithReplyFallback(
+        chatId,
+        `⚠️ <b>Rejection Failed:</b> ${escapeHtml(err?.message || String(err))}`,
+        replyToMessageId
+      );
+      return {
+        handled: true,
+        command: '/rejected',
+        jobUuid: targetJob.job_uuid,
+        success: false,
+        reason: err?.message || 'Rejection failed',
+      };
+    }
+
+    if (this.workerDaemon?.terminateActiveSession) {
+      await this.workerDaemon.terminateActiveSession(targetJob.job_uuid, targetJob.worker_pid).catch(() => {});
+    } else if (this.workerDaemon?.rejectSubmission) {
+      await this.workerDaemon.rejectSubmission(targetJob.job_uuid, senderId, reason).catch(() => {});
+    } else {
+      safeKillPid(targetJob.worker_pid);
+    }
+
+    await this.archiveAbortedIfWorkspaceExists(updated, reason);
+
+    await this.sendMessageWithReplyFallback(
+      chatId,
+      `❌ <b>Application Rejected:</b> Job <code>#JOB-${escapeHtml(targetJob.job_uuid.slice(0, 8))}</code> rejected by @${escapeHtml(senderUsername)}. Reason: <i>${escapeHtml(scrubCardSecrets(reason))}</i>. Queue lock released.`,
+      replyToMessageId
+    );
+    return { handled: true, command: '/rejected', jobUuid: targetJob.job_uuid, success: true };
+  }
+
+  private async executeResolve(
+    targetJob: QueueJobRecord,
+    senderId: number,
+    senderUsername: string,
+    chatId: number,
+    replyToMessageId?: number,
+    notes: string = ''
+  ): Promise<SolverCommandResult> {
+    if (
+      targetJob.status !== CanonicalState.PAUSED_WAITING_VERIFICATION &&
+      targetJob.status !== CanonicalState.AWAITING_INPUT
+    ) {
+      await this.sendMessageWithReplyFallback(
+        chatId,
+        `⚠️ Job is in state <code>${escapeHtml(targetJob.status)}</code>; <code>/resolve</code> is valid only in <code>PAUSED_WAITING_VERIFICATION</code> or <code>AWAITING_INPUT</code>.`,
+        replyToMessageId
+      );
+      return {
+        handled: true,
+        command: '/resolve',
+        jobUuid: targetJob.job_uuid,
+        success: false,
+        reason: `Invalid state ${targetJob.status} for /resolve`,
+      };
+    }
+
+    const trimmedNotes = notes.trim();
+    if (!trimmedNotes) {
+      await this.sendMessageWithReplyFallback(
+        chatId,
+        `⚠️ <b>Instructions Required:</b> Provide guidance, e.g. <code>/resolve #JOB-${escapeHtml(targetJob.job_uuid.slice(0, 8))} Set notice period to Immediate</code>.`,
+        replyToMessageId
+      );
+      return {
+        handled: true,
+        command: '/resolve',
+        jobUuid: targetJob.job_uuid,
+        success: false,
+        reason: 'Empty /resolve instructions',
+      };
+    }
+
+    if (CONTRADICTORY_COMMAND_RE.test(trimmedNotes)) {
+      await this.sendMessageWithReplyFallback(
+        chatId,
+        '⚠️ <b>Contradictory Instructions Rejected:</b> <code>/resolve</code> guidance cannot contain embedded control commands like <code>/done</code> or <code>/rejected</code>.',
+        replyToMessageId
+      );
+      return {
+        handled: true,
+        command: '/resolve',
+        jobUuid: targetJob.job_uuid,
+        success: false,
+        reason: 'Contradictory command token inside /resolve guidance',
+      };
+    }
+
+    try {
+      this.queueRepo.transition({
+        jobUuid: targetJob.job_uuid,
+        fromStatus: targetJob.status,
+        toStatus: CanonicalState.RUNNING,
+        actor: 'ADMIN',
+        operatorId: senderId,
+        reason: trimmedNotes,
+        patch: {
+          command: '/resolve',
+          adminUsername: senderUsername,
+          notes: trimmedNotes,
+          checkpointId: null,
+          approvalNonceHash: null,
+          approvalExpiresAt: null,
+        },
+      });
+    } catch (err: any) {
+      await this.sendMessageWithReplyFallback(
+        chatId,
+        `⚠️ <b>Resolve Failed:</b> ${escapeHtml(err?.message || String(err))}`,
+        replyToMessageId
+      );
+      return {
+        handled: true,
+        command: '/resolve',
+        jobUuid: targetJob.job_uuid,
+        success: false,
+        reason: err?.message || 'Resolve failed',
+      };
+    }
+
+    if (this.workerDaemon?.forwardResolveGuidance) {
+      await this.workerDaemon.forwardResolveGuidance(targetJob.job_uuid, trimmedNotes).catch(() => false);
+    }
+
+    await this.sendMessageWithReplyFallback(
+      chatId,
+      `✏️ <b>Instructions Injected:</b> Guidance applied for <code>#JOB-${escapeHtml(targetJob.job_uuid.slice(0, 8))}</code>. Agent will adjust fields and capture a fresh checkpoint.`,
+      replyToMessageId
+    );
+    return { handled: true, command: '/resolve', jobUuid: targetJob.job_uuid, success: true };
+  }
+
+  private async executeRetryArchive(
+    targetJob: QueueJobRecord,
+    chatId: number,
+    replyToMessageId?: number
+  ): Promise<SolverCommandResult> {
+    if (targetJob.status !== CanonicalState.COMPLETING) {
+      await this.sendMessageWithReplyFallback(
+        chatId,
+        `⚠️ <code>/retry_archive</code> requires job in <code>COMPLETING</code> state (currently <code>${escapeHtml(targetJob.status)}</code>).`,
+        replyToMessageId
+      );
+      return {
+        handled: true,
+        command: '/retry_archive',
+        jobUuid: targetJob.job_uuid,
+        success: false,
+        reason: `Job not in COMPLETING state (${targetJob.status})`,
+      };
+    }
+
+    try {
+      let archivePath: string | undefined;
+      if (this.archiveBridge?.retryArchive) {
+        const res = await this.archiveBridge.retryArchive(targetJob);
+        if (!res.success) {
+          throw new Error('Archive bridge retry returned success=false');
+        }
+        archivePath = res.archivePath;
+      } else {
+        const wm = new WorkspaceManager(this.config.paths.workspaceRoot);
+        const paths = wm.getWorkspacePaths(targetJob.job_uuid);
+        const payload = JSON.parse(targetJob.canonical_payload_json) as CanonicalJobPosting;
+        const packager = new ZipPackager(this.db, this.config.paths.archiveDir);
+        const res = await packager.packageAndVerifyArchive(targetJob, paths, payload);
+        archivePath = res.archivePath;
+        wm.cleanupWorkspace(targetJob.job_uuid);
+      }
+
+      await this.sendMessageWithReplyFallback(
+        chatId,
+        `💾 <b>Archive Completed:</b> <code>#JOB-${escapeHtml(targetJob.job_uuid.slice(0, 8))}</code> archived${archivePath ? ` to <code>${escapeHtml(archivePath)}</code>` : ''} and transitioned to <code>DONE</code>.`,
+        replyToMessageId
+      );
+      return { handled: true, command: '/retry_archive', jobUuid: targetJob.job_uuid, success: true };
+    } catch (err: any) {
+      await this.sendMessageWithReplyFallback(
+        chatId,
+        `⚠️ <b>Archive Retry Failed:</b> ${escapeHtml(err?.message || String(err))}`,
+        replyToMessageId
+      );
+      return {
+        handled: true,
+        command: '/retry_archive',
+        jobUuid: targetJob.job_uuid,
+        success: false,
+        reason: err?.message || 'Archive retry failed',
+      };
+    }
   }
 }
