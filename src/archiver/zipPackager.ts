@@ -8,6 +8,7 @@ import { CanonicalState } from '../domain/states.ts';
 import { sanitizeNameForFilename } from '../domain/payload.ts';
 import { computeSha256, buildAuditManifest } from './manifest.ts';
 import { scrubSecrets } from './scrubber.ts';
+import { rebuildCatalog } from './catalogRebuild.ts';
 import type { WorkspacePaths } from '../worker/workspaceManager.ts';
 import type { CanonicalJobPosting } from '../config/schemas.ts';
 
@@ -125,6 +126,7 @@ export class ZipPackager {
     const shortUuid = job.job_uuid.slice(0, 8);
 
     const archiveFilename = `${dateStr}_${sanitizedCompany}_${sanitizedRole}_${shortUuid}.zip`;
+    const rootFolder = archiveFilename.replace(/\.zip$/, '');
     const targetPath = path.join(this.archiveDir, archiveFilename);
     const tmpPath = `${targetPath}.tmp`;
 
@@ -137,8 +139,9 @@ export class ZipPackager {
         if (scrub) {
           content = Buffer.from(scrubSecrets(content.toString('utf8')), 'utf8');
         }
-        entries.set(entryName, content);
-        fileHashes[entryName] = computeSha256(content);
+        const prefixedName = `${rootFolder}/${entryName}`;
+        entries.set(prefixedName, content);
+        fileHashes[prefixedName] = computeSha256(content);
       }
     }
 
@@ -152,28 +155,57 @@ export class ZipPackager {
     addFile('data/pre_submission_summary.json', paths.preSubmissionSummaryPath);
     addFile('data/user_instructions.md', paths.userInstructionsPath);
     addFile('logs/session_output.log', paths.stdoutLogPath, true); // scrub secrets in logs
+    addFile('logs/event_trace.jsonl', paths.eventStreamLogPath, true);
+    addFile('logs/agy_stderr.log', paths.stderrLogPath, true);
 
     // Assemble manifest.json
     const manifest = buildAuditManifest(job, canonicalPayload, fileHashes);
     const manifestBuf = Buffer.from(JSON.stringify(manifest, null, 2), 'utf8');
-    entries.set('manifest.json', manifestBuf);
+    entries.set(`${rootFolder}/manifest.json`, manifestBuf);
 
     // Build ZIP buffer
     const zipBuffer = buildZipBuffer(entries);
     const archiveSha256 = 'sha256:' + crypto.createHash('sha256').update(zipBuffer).digest('hex');
 
-    // Write to temporary file first (atomic publish pattern)
-    fs.writeFileSync(tmpPath, zipBuffer);
+    // Write to temporary file with 0600 permissions, fsync, and verify checksum (retry once on corruption per TC-25)
+    const maxAttempts = 2;
+    let verified = false;
+    let lastWrittenSha256 = '';
 
-    // Verify written file checksum
-    const writtenSha256 = computeSha256(tmpPath);
-    if (writtenSha256 !== archiveSha256) {
-      fs.unlinkSync(tmpPath);
-      throw new Error(`Archive verification failed: computed ${archiveSha256} vs written ${writtenSha256}`);
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      fs.writeFileSync(tmpPath, zipBuffer, { mode: 0o600 });
+      try {
+        fs.chmodSync(tmpPath, 0o600);
+      } catch {
+        // Ignore if filesystem does not support chmod
+      }
+
+      // Verify written file checksum
+      lastWrittenSha256 = computeSha256(tmpPath);
+      if (lastWrittenSha256 === archiveSha256) {
+        verified = true;
+        break;
+      }
+
+      // Corrupt .tmp file detected: delete and retry
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // Ignore unlink errors
+      }
+    }
+
+    if (!verified) {
+      throw new Error(`Archive verification failed: computed ${archiveSha256} vs written ${lastWrittenSha256}`);
     }
 
     // Atomic POSIX rename
     fs.renameSync(tmpPath, targetPath);
+    try {
+      fs.chmodSync(targetPath, 0o600);
+    } catch {
+      // Ignore if filesystem does not support chmod
+    }
 
     // Mark job DONE in database
     this.queueRepo.transition(job.job_uuid, CanonicalState.DONE, 'WORKER', null, {
@@ -181,6 +213,9 @@ export class ZipPackager {
       archiveSha256,
       notes: `Successfully archived to ${archiveFilename}`,
     });
+
+    // Update applied_index.json atomically on DONE
+    rebuildCatalog(this.db, this.archiveDir);
 
     return {
       success: true,

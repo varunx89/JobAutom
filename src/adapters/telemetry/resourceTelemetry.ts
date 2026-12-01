@@ -1,4 +1,5 @@
 import os from 'node:os';
+import fs from 'node:fs';
 import type { TelemetryConfig } from '../../config/types.ts';
 
 export interface SystemTelemetryMetrics {
@@ -8,15 +9,22 @@ export interface SystemTelemetryMetrics {
   workerRssMb: number;
   temperatureCelsius: number | 'unsupported';
   sensorsSupported: boolean;
+  /** Free disk space at the workspace/archive path, in MB. -1 if unsupported. */
+  diskFreeMb: number;
+  /** Total disk space at the workspace/archive path, in MB. -1 if unsupported. */
+  diskTotalMb: number;
   healthy: boolean;
   warnings: string[];
 }
 
 export class ResourceTelemetryProvider {
   private config: TelemetryConfig;
+  /** Path to watch for disk space (workspace root or archive dir). */
+  private diskWatchPath: string;
 
-  constructor(config: TelemetryConfig) {
+  constructor(config: TelemetryConfig, diskWatchPath?: string) {
     this.config = config;
+    this.diskWatchPath = diskWatchPath ?? os.tmpdir();
   }
 
   async getMetrics(): Promise<SystemTelemetryMetrics> {
@@ -27,7 +35,27 @@ export class ResourceTelemetryProvider {
     const memoryUsage = process.memoryUsage();
     const workerRssMb = Math.round(memoryUsage.rss / (1024 * 1024));
 
-    // Thermal telemetry: only queried if sensors are explicitly supported on deployment target
+    // ── Disk space watchdog (TC-19/TC-20) ─────────────────────────────────
+    let diskFreeMb = -1;
+    let diskTotalMb = -1;
+    try {
+      // statfsSync is available in Node.js >= 22
+      if (typeof (fs as any).statfsSync === 'function') {
+        const stat = (fs as any).statfsSync(this.diskWatchPath) as {
+          bsize: number;
+          bfree: number;
+          blocks: number;
+        };
+        diskFreeMb = Math.round((stat.bfree * stat.bsize) / (1024 * 1024));
+        diskTotalMb = Math.round((stat.blocks * stat.bsize) / (1024 * 1024));
+      }
+    } catch {
+      // statfs not available or path does not exist — non-fatal
+      diskFreeMb = -1;
+      diskTotalMb = -1;
+    }
+
+    // ── Thermal telemetry (optional, deployment-specific) ─────────────────
     let temperatureCelsius: number | 'unsupported' = 'unsupported';
     if (this.config.sensorsSupported && this.config.endpointUrl) {
       try {
@@ -43,6 +71,7 @@ export class ResourceTelemetryProvider {
       }
     }
 
+    // ── Threshold checks ─────────────────────────────────────────────────
     const warnings: string[] = [];
     if (freeRamMb < this.config.minFreeRamMb) {
       warnings.push(`Low available memory: ${freeRamMb}MB < ${this.config.minFreeRamMb}MB`);
@@ -53,6 +82,11 @@ export class ResourceTelemetryProvider {
     if (typeof temperatureCelsius === 'number' && temperatureCelsius > this.config.maxSocTempCelsius) {
       warnings.push(`High temperature: ${temperatureCelsius}°C > ${this.config.maxSocTempCelsius}°C`);
     }
+    // Disk free threshold: warn if < 500 MB (configurable; fall back to 500 MB)
+    const minDiskFreeMb = (this.config as any).minDiskFreeMb ?? 500;
+    if (diskFreeMb >= 0 && diskFreeMb < minDiskFreeMb) {
+      warnings.push(`Low disk space: ${diskFreeMb}MB free < ${minDiskFreeMb}MB threshold`);
+    }
 
     return {
       freeRamMb,
@@ -61,6 +95,8 @@ export class ResourceTelemetryProvider {
       workerRssMb,
       temperatureCelsius,
       sensorsSupported: this.config.sensorsSupported,
+      diskFreeMb,
+      diskTotalMb,
       healthy: warnings.length === 0,
       warnings,
     };

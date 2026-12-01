@@ -8,9 +8,12 @@
   },
   "scripts": {
     "start": "node --experimental-strip-types src/index.ts",
-    "worker": "node --experimental-strip-types src/worker/workerDaemon.ts",
-    "test": "node --experimental-strip-types --test tests/unit/*.test.ts tests/integration/*.test.ts tests/e2e/*.test.ts",
-    "cli": "node --experimental-strip-types src/cli/index.ts"
+    "worker": "node --experimental-strip-types src/worker/main.ts",
+    "test": "node --experimental-strip-types --test tests/unit/*.test.ts tests/integration/*.test.ts tests/e2e/suite/*.test.ts",
+    "test:unit": "node --experimental-strip-types --test tests/unit/*.test.ts",
+    "test:integration": "node --experimental-strip-types --test tests/integration/*.test.ts",
+    "test:e2e": "node --experimental-strip-types --test tests/e2e/suite/*.test.ts",
+    "cli": "node --experimental-strip-types bin/jobautom"
   },
   "keywords": [
     "job-automation",

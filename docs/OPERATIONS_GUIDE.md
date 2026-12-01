@@ -33,13 +33,21 @@ export ADMIN_USER_IDS="123456789,987654321"
 ```
 
 ### 1.3 Running the Test Suite
-Run the comprehensive automated test suite (31 unit, integration, and e2e tests):
+Run the comprehensive automated test suite (unit, integration, and E2E suites):
 ```bash
 npm test
+# Or individually:
+npm run test:unit
+npm run test:integration
+npm run test:e2e
 ```
 
-### 1.4 Starting the Worker Daemon
-Start the supervisor-neutral worker:
+### 1.4 Starting the Orchestrator / Worker
+Start the full orchestrator (Telegram polling loops + worker daemon + boot recovery):
+```bash
+npm start
+```
+Or start the standalone worker daemon only:
 ```bash
 npm run worker
 ```
@@ -108,6 +116,12 @@ When an application reaches the pre-submission checkpoint:
   - Aborts application immediately. Worker terminates child session, cleans workspace, marks `REJECTED`, and releases queue mutex.
 - `/resolve <instructions>`:
   - Injects operator guidance into the active session. The agent updates fields, captures a fresh screenshot, and re-enters the verification checkpoint.
+- `/confirm_submitted #JOB-<id>` / `/confirm_not_submitted #JOB-<id>`:
+  - Resolves a `SUBMISSION_UNCERTAIN` state after a crash/timeout during `SUBMITTING`, either transitioning to `COMPLETING` (to archive) or re-queuing/aborting safely.
+- `/retry_archive #JOB-<id>`:
+  - Retries ZIP packaging after a transient `ENOSPC` / archival error while preserving the `COMPLETING` lock.
+- `/force_unlock #JOB-<id> [reason]`:
+  - Master-admin emergency override to kill a hung process tree and release the queue lock.
 - `/inspect`:
   - Dumps debug details and log tail in Telegram.
 

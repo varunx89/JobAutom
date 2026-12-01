@@ -45,7 +45,7 @@ export function buildAuditManifest(
       trigger_command: job.reply_trigger_text || '/applyit',
     },
     governance_and_approval: {
-      solver_chat_id: job.telegram_chat_id,
+      solver_chat_id: job.solver_chat_id ?? job.telegram_chat_id,
       solver_message_id: job.solver_message_id || undefined,
       authorization_timestamp: job.resolved_at || new Date().toISOString(),
       authorized_by_admin_id: job.resolved_by_admin_id || 0,
@@ -59,10 +59,7 @@ export function buildAuditManifest(
       kernel: process.env.HOST_KERNEL_VERSION || 'generic_posix',
       cli_adapter: process.env.AGY_LAUNCH_ADAPTER || 'subprocess',
       selected_model: 'inherit',
-      skills_invoked: skillsInvoked.length > 0 ? skillsInvoked : [
-        { name: 'agenticleaf', action: 'tailor_and_compile', duration_sec: 1.0 },
-        { name: 'browser-daemon', action: 'capture_fullpage', duration_sec: 1.0 },
-      ],
+      skills_invoked: skillsInvoked,
     },
     file_integrity_hashes: fileHashes,
   };

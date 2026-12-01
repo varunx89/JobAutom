@@ -50,7 +50,12 @@ test('Archiver: ZIP Creation, Atomic Publish, and Manifest Verification', async 
   repo.dequeueNext('worker-1', 300);
   repo.transition('uuid-arch-1', 'RUNNING' as any, 'WORKER');
   repo.transition('uuid-arch-1', 'PAUSED_WAITING_VERIFICATION' as any, 'WORKER');
-  const completingJob = repo.transition('uuid-arch-1', 'COMPLETING' as any, 'ADMIN', 999, {
+  // 2-phase submission: PAUSED_WAITING_VERIFICATION → SUBMITTING → COMPLETING
+  repo.transition('uuid-arch-1', 'SUBMITTING' as any, 'ADMIN', 999, {
+    checkpointId: 'ckpt-arch-1',
+    approvalNonce: 'nonce-arch-1',
+  });
+  const completingJob = repo.transition('uuid-arch-1', 'COMPLETING' as any, 'WORKER', null, {
     submissionConfirmed: true,
   });
 
@@ -80,11 +85,12 @@ test('Archiver: ZIP Creation, Atomic Publish, and Manifest Verification', async 
   // Read and inspect generated ZIP
   const zipBuf = fs.readFileSync(archiveResult.archivePath);
   const inspection = inspectZipBuffer(zipBuf);
+  const rootPrefix = archiveResult.archiveFilename.replace(/\.zip$/, '');
   assert.equal(inspection.safe, true);
-  assert.ok(inspection.fileList.includes('manifest.json'));
-  assert.ok(inspection.fileList.includes('JD.md'));
-  assert.ok(inspection.fileList.includes('resume.pdf'));
-  assert.ok(inspection.fileList.includes('logs/session_output.log'));
+  assert.ok(inspection.fileList.includes(`${rootPrefix}/manifest.json`));
+  assert.ok(inspection.fileList.includes(`${rootPrefix}/JD.md`));
+  assert.ok(inspection.fileList.includes(`${rootPrefix}/resume.pdf`));
+  assert.ok(inspection.fileList.includes(`${rootPrefix}/logs/session_output.log`));
 
   // Test catalog rebuild
   const catalogRes = rebuildCatalog(db, archiveDir);

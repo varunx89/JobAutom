@@ -399,3 +399,13 @@ The following items are intentionally marked `TBD` in `DEPLOYMENT_PROFILE.templa
 6. Hardware thermal/battery sensor availability (handled gracefully as `unsupported` when absent).
 7. Telegram Bot API secret tokens and administrator user IDs.
 8. Optional archive sharing provider (e.g. QuickShare or SCP).
+
+---
+
+## 12. Remediation Completion Status (M1–M4)
+
+- **M1 (State Machine, DB, Queue, Crash Recovery)**: Complete — 12-state canonical state machine, SQLite WAL `BEGIN IMMEDIATE` atomic dequeue, CAS + `lease_epoch` fencing, non-destructive v1→v2 migrations, `disambiguationRepo`, `submissionLedgerRepo`, and `reclaimStaleLeases()` crash recovery.
+- **M2 (Config, Profile, Telegram, Parser, Attachments, Auth, Cards)**: Complete — Fail-closed config/profile loading, dual-bot long polling with durable offsets and 429/502 backoff, multi-job segmentation, ZIP/PDF security vault, fail-closed RBAC, and HTML-escaped/PII-masked cards.
+- **M3 (Worker Lifecycle, HITL Submission Safety, Skill Adapters)**: Complete — `WorkerDaemon` with 2-phase HITL submission (`PAUSED_WAITING_VERIFICATION → SUBMITTING → COMPLETING → DONE`), `SUBMISSION_UNCERTAIN` recovery, separated active-agent vs human-wait timeouts (2h/6h/12h reminders, 24h auto-abort), session nonce stream anchoring, `outputScanner`, read-only `input/` workspace, and allowlisted subprocess env.
+- **M4 (Archiver, CLI, Bootstrap, Telemetry, Docs)**: Complete — `ZipPackager` (`0600` mode, `CONF-08` root prefix, `TC-25` corrupt-`.tmp` rebuild, atomic `applied_index.json` update), `manifest.ts` truthful provenance, `scrubber.ts` secret + PII redaction, `ResourceTelemetryProvider` disk + RSS + thermal watchdogs, `jobautom` CLI (`status`, `queue`, `inspect --tail`, `pause`, `resume`, `force-unlock`, `catalog rebuild`, `archive export`), and full `src/index.ts` orchestrator bootstrap.
+

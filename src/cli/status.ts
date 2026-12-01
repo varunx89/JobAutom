@@ -15,8 +15,11 @@ export async function showStatus(db: DatabaseSync, config: AppConfig): Promise<v
   console.log(`                     JOBAUTOM ENGINE STATUS: ${isPaused ? 'PAUSED' : 'ACTIVE'}`);
   console.log(`================================================================================`);
   console.log(`Deployment Host: ${process.env.HOST_ENVIRONMENT_TYPE || 'TBD (Deployment-Neutral)'}`);
+  const diskInfo = metrics.diskFreeMb >= 0
+    ? `Disk: ${metrics.diskFreeMb}MB free / ${metrics.diskTotalMb}MB`
+    : 'Disk: N/A';
   console.log(
-    `System Health: Memory: ${metrics.freeRamMb}MB free / ${metrics.totalRamMb}MB | CPU Load (1m): ${metrics.cpuLoadAvg1m.toFixed(2)} | Temp: ${metrics.temperatureCelsius === 'unsupported' ? 'Unsupported' : `${metrics.temperatureCelsius}°C`}`
+    `System Health: Memory: ${metrics.freeRamMb}MB free / ${metrics.totalRamMb}MB | CPU Load (1m): ${metrics.cpuLoadAvg1m.toFixed(2)} | Temp: ${metrics.temperatureCelsius === 'unsupported' ? 'Unsupported' : `${metrics.temperatureCelsius}°C`} | ${diskInfo}`
   );
   console.log(`--------------------------------------------------------------------------------`);
   if (activeJob) {

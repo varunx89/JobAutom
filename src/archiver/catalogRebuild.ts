@@ -56,7 +56,9 @@ export function rebuildCatalog(db: DatabaseSync, archiveDir: string): {
   }
 
   const catalogPath = path.join(archiveDir, 'applied_index.json');
-  fs.writeFileSync(catalogPath, JSON.stringify(entries, null, 2), { mode: 0o644 });
+  const tmpCatalogPath = `${catalogPath}.tmp.${process.pid}.${Date.now()}`;
+  fs.writeFileSync(tmpCatalogPath, JSON.stringify(entries, null, 2), { mode: 0o600 });
+  fs.renameSync(tmpCatalogPath, catalogPath);
 
   return {
     rebuiltCount: entries.length,
