@@ -340,6 +340,13 @@ test('[Tier 1][Simulated] T1-E2E-01 Full Google Form E2E pipeline: polling, subp
       maxRepairCycles: 2,
       gformsInjectionDefenseLevel: 'strict',
     },
+    telemetry: {
+      provider: 'os_module',
+      minFreeRamMb: 64,
+      maxWorkerRssMb: 1024,
+      maxSocTempCelsius: 75,
+      sensorsSupported: false,
+    },
   });
 
   const worker = new WorkerDaemon(db, config);
@@ -653,6 +660,13 @@ test('[Tier 1][Simulated] T1-E2E-03 Worker AWAITING_INPUT -> Solver /resolve -> 
       strictSubmissionBoundary: true,
       extraFlags: [],
     } as any,
+    telemetry: {
+      provider: 'os_module',
+      minFreeRamMb: 64,
+      maxWorkerRssMb: 1024,
+      maxSocTempCelsius: 75,
+      sensorsSupported: false,
+    },
   });
 
   const jobUuid = crypto.randomUUID();
@@ -978,6 +992,13 @@ test('[Tier 1][Simulated] T1-PARSER-03 Preserve text_link entities, forward_orig
       strictSubmissionBoundary: true,
       extraFlags: [],
     } as any,
+    telemetry: {
+      provider: 'os_module',
+      minFreeRamMb: 64,
+      maxWorkerRssMb: 1024,
+      maxSocTempCelsius: 75,
+      sensorsSupported: false,
+    },
   });
 
   const ingestion = new IngestionService(db, config);

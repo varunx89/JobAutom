@@ -17,6 +17,33 @@ export interface SystemTelemetryMetrics {
   warnings: string[];
 }
 
+/**
+ * Parses `MemAvailable` (in MiB) from Linux `/proc/meminfo` text.
+ * Returns null if `MemAvailable` is absent or invalid.
+ */
+export function parseLinuxMemAvailableMb(meminfoContent: string): number | null {
+  const match = meminfoContent.match(/^MemAvailable:\s+(\d+)\s+kB\b/m);
+  if (!match) return null;
+  const kb = Number.parseInt(match[1], 10);
+  if (!Number.isSafeInteger(kb) || kb < 0) return null;
+  return Math.round(kb / 1024);
+}
+
+function getAvailableRamMb(totalRamMb: number): number {
+  if (process.platform === 'linux') {
+    try {
+      const meminfo = fs.readFileSync('/proc/meminfo', 'utf8');
+      const availMb = parseLinuxMemAvailableMb(meminfo);
+      if (availMb !== null) {
+        return Math.min(availMb, totalRamMb);
+      }
+    } catch {
+      // Fall back to os.freemem() when /proc/meminfo is unavailable
+    }
+  }
+  return Math.round(os.freemem() / (1024 * 1024));
+}
+
 export class ResourceTelemetryProvider {
   private config: TelemetryConfig;
   /** Path to watch for disk space (workspace root or archive dir). */
@@ -28,8 +55,9 @@ export class ResourceTelemetryProvider {
   }
 
   async getMetrics(): Promise<SystemTelemetryMetrics> {
-    const freeRamMb = Math.round(os.freemem() / (1024 * 1024));
     const totalRamMb = Math.round(os.totalmem() / (1024 * 1024));
+    // Use Linux MemAvailable (free + reclaimable page cache) rather than raw MemFree (os.freemem())
+    const freeRamMb = getAvailableRamMb(totalRamMb);
     const loadAvg = os.loadavg();
     const cpuLoadAvg1m = loadAvg.length > 0 ? loadAvg[0] : 0;
     const memoryUsage = process.memoryUsage();

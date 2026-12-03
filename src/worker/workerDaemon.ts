@@ -133,6 +133,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
   private stepping: boolean = false;
   private bootRecovered: boolean = false;
   private lastHeartbeatAtMs: number = 0;
+  private lastTelemetryDeferLogAtMs: number = 0;
   private loopInterval?: NodeJS.Timeout;
   private reminderInterval?: NodeJS.Timeout;
   private activeSession?: ActiveSession;
@@ -437,6 +438,13 @@ export class WorkerDaemon implements SolverWorkerBridge {
           metrics.temperatureCelsius > this.config.telemetry.maxSocTempCelsius;
         const lowRam = metrics.freeRamMb < this.config.telemetry.minFreeRamMb;
         if (overTemp || lowRam) {
+          const nowMs = Date.now();
+          if (nowMs - this.lastTelemetryDeferLogAtMs >= 60_000) {
+            this.lastTelemetryDeferLogAtMs = nowMs;
+            console.warn(
+              `[worker] Deferring dequeue due to resource gate: freeRam=${metrics.freeRamMb}MB (min=${this.config.telemetry.minFreeRamMb}MB), temp=${metrics.temperatureCelsius}`
+            );
+          }
           return;
         }
       }

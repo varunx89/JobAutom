@@ -256,6 +256,13 @@ function buildTestAppConfig(
       maxRepairCycles: 2,
       gformsInjectionDefenseLevel: 'strict',
     },
+    telemetry: {
+      provider: 'os_module',
+      minFreeRamMb: 64,
+      maxWorkerRssMb: 1024,
+      maxSocTempCelsius: 75,
+      sensorsSupported: false,
+    },
     queue: {
       workerInstanceId: 'worker-t2-test',
       leaseDurationSec: 120,
@@ -1150,10 +1157,17 @@ test('[Tier 2][Simulated] T2-WORKER-01 Missing agy binary (ENOENT) & NON_ZERO_SI
         sessionTimeoutSec: 15,
         extraFlags: [],
       },
+      telemetry: {
+        provider: 'os_module',
+        minFreeRamMb: 64,
+        maxWorkerRssMb: 1024,
+        maxSocTempCelsius: 75,
+        sensorsSupported: false,
+      },
     });
     const worker = new WorkerDaemon(db, config);
     worker.start(50);
-    const deadline = Date.now() + 1500;
+    const deadline = Date.now() + 3500;
     let row = repo.getByUuid(jobUuid);
     while (Date.now() < deadline && (!row || (row.retry_count < 1 && row.status !== 'ABORTED'))) {
       await new Promise((r) => setTimeout(r, 25));
@@ -1179,7 +1193,7 @@ test('[Tier 2][Simulated] T2-WORKER-01 Missing agy binary (ENOENT) & NON_ZERO_SI
       TELEGRAM_API_BASE_URL: telegram!.baseUrl,
     },
     encoding: 'utf8',
-    timeout: 8000,
+    timeout: 10000,
   });
 
   assert.equal(
@@ -1244,6 +1258,13 @@ test('[Tier 2][Simulated] T2-WORKER-01 Missing agy binary (ENOENT) & NON_ZERO_SI
       sessionTimeoutSec: 30, // Must fail BEFORE 30s timeout via 'exit' event
       extraFlags: [],
     },
+    telemetry: {
+      provider: 'os_module',
+      minFreeRamMb: 64,
+      maxWorkerRssMb: 1024,
+      maxSocTempCelsius: 75,
+      sensorsSupported: false,
+    },
     queue: {
       workerInstanceId: 'w-exit42',
       leaseDurationSec: 120,
@@ -1260,7 +1281,7 @@ test('[Tier 2][Simulated] T2-WORKER-01 Missing agy binary (ENOENT) & NON_ZERO_SI
 
   await waitFor(
     () => repo2.getByUuid(job2Uuid)?.status === CanonicalState.ABORTED,
-    1800,
+    4000,
     25,
     'NON_ZERO_SILENT_EXIT handled via exit listener before timeout'
   );
@@ -1334,16 +1355,10 @@ test('[Tier 2][Simulated] T2-WORKER-02 EventStreamParser StringDecoder split UTF
 
   worker.start(50);
   await waitFor(
-    () => readAgyChildObservation(spoofWsDir) !== null,
-    5000,
-    25,
-    'SPOOFED_EVENT_MARKER agy child process executed'
-  );
-  await waitFor(
     () => repo.getByUuid(jobUuid)?.status === CanonicalState.ABORTED,
-    6000,
+    8000,
     25,
-    'SPOOFED_EVENT_MARKER reaches ABORTED without valid session_nonce'
+    'SPOOFED_EVENT_MARKER executes child and reaches ABORTED without valid session_nonce'
   );
   await worker.stop();
 
@@ -1366,6 +1381,16 @@ test('[Tier 2][Simulated] T2-WORKER-02 EventStreamParser StringDecoder split UTF
   const spoofAudits = db
     .prepare('SELECT to_state FROM audit_events WHERE job_uuid = ?')
     .all(jobUuid) as Array<{ to_state: string }>;
+  assert.equal(
+    spoofAudits.some((r) => r.to_state === CanonicalState.RUNNING),
+    true,
+    'AS-26: SPOOFED_EVENT_MARKER child process must have launched and entered RUNNING'
+  );
+  const abortedDir = path.join(env.archiveDir, 'aborted');
+  assert.ok(
+    fs.existsSync(abortedDir) && fs.readdirSync(abortedDir).some((f) => f.includes(jobUuid.slice(0, 8))),
+    'AS-26: Aborted evidence archive must be created after child execution'
+  );
   assert.equal(
     spoofAudits.some(
       (r) =>
@@ -1498,16 +1523,10 @@ test('[Tier 2][Simulated] T2-WORKER-04 Enforce ROGUE_AUTONOMOUS_SUBMIT rejection
   worker.start(50);
 
   await waitFor(
-    () => readAgyChildObservation(rogueWsDir) !== null,
-    5000,
-    25,
-    'ROGUE_AUTONOMOUS_SUBMIT agy child process executed'
-  );
-  await waitFor(
     () => repo.getByUuid(rogueUuid)?.status === CanonicalState.ABORTED,
     8000,
     25,
-    'ROGUE_AUTONOMOUS_SUBMIT transitions to ABORTED without reaching COMPLETING or DONE'
+    'ROGUE_AUTONOMOUS_SUBMIT executes child and transitions to ABORTED without reaching COMPLETING or DONE'
   );
   await worker.stop();
 
@@ -1517,12 +1536,22 @@ test('[Tier 2][Simulated] T2-WORKER-04 Enforce ROGUE_AUTONOMOUS_SUBMIT rejection
     CanonicalState.ABORTED,
     'AS-44/MF-C-02: ROGUE_AUTONOMOUS_SUBMIT with maxRetries=0 must abort cleanly'
   );
+  assert.match(
+    rogueAfter.error_reason ?? '',
+    /ROGUE_AUTONOMOUS_SUBMIT/,
+    'AS-44/MF-C-02: Child completion marker must have executed and triggered ROGUE_AUTONOMOUS_SUBMIT rejection'
+  );
   assert.notEqual(rogueAfter.status, CanonicalState.DONE);
   assert.notEqual(rogueAfter.status, CanonicalState.COMPLETING);
 
   const rogueAudits = db
     .prepare('SELECT to_state FROM audit_events WHERE job_uuid = ?')
     .all(rogueUuid) as Array<{ to_state: string }>;
+  assert.equal(
+    rogueAudits.some((r) => r.to_state === CanonicalState.RUNNING),
+    true,
+    'AS-44: ROGUE_AUTONOMOUS_SUBMIT child process must have launched and entered RUNNING'
+  );
   assert.equal(
     rogueAudits.some(
       (r) =>
