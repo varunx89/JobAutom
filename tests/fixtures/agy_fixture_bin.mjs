@@ -44,21 +44,23 @@ function buildMinimalPdf() {
   );
 }
 
-function parsePromptFileArg(argv) {
+function parsePromptFromArgv(argv) {
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === '--prompt-file' && argv[i + 1]) {
+    if ((argv[i] === '-p' || argv[i] === '--prompt') && argv[i + 1]) {
       return argv[i + 1];
+    }
+    if (argv[i] === '--prompt-file' && argv[i + 1] && fs.existsSync(argv[i + 1])) {
+      return fs.readFileSync(argv[i + 1], 'utf8');
     }
   }
   return undefined;
 }
 
-function extractNonceFromPrompt(promptFilePath) {
-  if (!promptFilePath || !fs.existsSync(promptFilePath)) return undefined;
-  const content = fs.readFileSync(promptFilePath, 'utf8');
-  const m1 = content.match(/\[JOB_EVENT:([A-Za-z0-9_-]+)\]/);
+function extractNonceFromPrompt(promptContent) {
+  if (!promptContent) return undefined;
+  const m1 = promptContent.match(/\[JOB_EVENT:([A-Za-z0-9_-]+)\]/);
   if (m1) return m1[1];
-  const m2 = content.match(/session_nonce["']?\s*[:=]\s*["']?([A-Za-z0-9_-]+)/i);
+  const m2 = promptContent.match(/session_nonce["']?\s*[:=]\s*["']?([A-Za-z0-9_-]+)/i);
   if (m2) return m2[1];
   return undefined;
 }
@@ -213,8 +215,8 @@ async function main() {
   }
 
   const scenario = fileCfg.scenario || process.env.JOBAUTOM_TEST_SCENARIO || 'HAPPY_CHECKPOINT_AND_SUBMIT';
-  const promptPath = parsePromptFileArg(process.argv.slice(2));
-  const nonce = fileCfg.sessionNonce || process.env.JOBAUTOM_SESSION_NONCE || extractNonceFromPrompt(promptPath) || 'test_nonce';
+  const promptContent = parsePromptFromArgv(process.argv.slice(2));
+  const nonce = fileCfg.sessionNonce || process.env.JOBAUTOM_SESSION_NONCE || extractNonceFromPrompt(promptContent) || 'test_nonce';
 
   recordEnvironmentObservation(workspaceDir);
 

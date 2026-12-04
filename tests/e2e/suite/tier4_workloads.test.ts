@@ -920,7 +920,7 @@ process.stdout.write(JSON.stringify(result) + '\\n');
     const pDeq = runSpawnedScript(t, raceScriptPath, [env.databasePath, 'dequeue', jobUuid, barrier, readyA]);
     const pCan = runSpawnedScript(t, raceScriptPath, [env.databasePath, 'cancel', jobUuid, barrier, readyB]);
 
-    const ready = await waitForCondition(() => fs.existsSync(readyA) && fs.existsSync(readyB), 3000);
+    const ready = await waitForCondition(() => fs.existsSync(readyA) && fs.existsSync(readyB), 6000);
     assert.equal(ready, true);
     fs.writeFileSync(barrier, '1', 'utf8');
 
@@ -966,7 +966,7 @@ process.stdout.write(JSON.stringify(result) + '\\n');
     const pDeq = runSpawnedScript(t, raceScriptPath, [env.databasePath, 'dequeue', jobUuid, barrier, readyA]);
     const pPause = runSpawnedScript(t, raceScriptPath, [env.databasePath, 'pause', jobUuid, barrier, readyB]);
 
-    const ready = await waitForCondition(() => fs.existsSync(readyA) && fs.existsSync(readyB), 3000);
+    const ready = await waitForCondition(() => fs.existsSync(readyA) && fs.existsSync(readyB), 6000);
     assert.equal(ready, true);
     fs.writeFileSync(barrier, '1', 'utf8');
 

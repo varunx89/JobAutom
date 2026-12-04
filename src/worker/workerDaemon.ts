@@ -865,8 +865,6 @@ export class WorkerDaemon implements SolverWorkerBridge {
         }
       }
 
-      const parser = new EventStreamParser(sessionNonce, true);
-
       const session: ActiveSession = {
         job: runningJob,
         leaseEpoch,
@@ -883,6 +881,115 @@ export class WorkerDaemon implements SolverWorkerBridge {
         closeStreams,
       };
       this.activeSession = session;
+
+      this.attachSessionMonitoring(
+        session,
+        stdoutStream,
+        stderrStream,
+        eventTraceStream,
+        closeStreams,
+        () => streamsClosed
+      );
+    } catch (err: any) {
+      closeStreams();
+      this.activeSession = undefined;
+      if (err instanceof ConflictError || err instanceof StaleLeaseError) {
+        console.warn(`[worker] Fencing conflict for job ${job.job_uuid}: ${err.message}`);
+        return;
+      }
+      try {
+        this.queueRepo.recordFailureAndScheduleRetry({
+          jobUuid: job.job_uuid,
+          actor: 'SYSTEM',
+          reason: `Execution prep error: ${err?.message ?? err}`,
+          expectedWorkerId: workerId,
+          expectedLeaseEpoch: leaseEpoch,
+        });
+      } catch {
+        // Ignore if already transitioned
+      }
+    }
+  }
+
+  private async resumeAgyTurn(
+    session: ActiveSession,
+    promptFilename: string,
+    promptContent: string
+  ): Promise<void> {
+    const paths = session.paths;
+    const promptPath = path.join(paths.agyMetaDir, promptFilename);
+    fs.mkdirSync(paths.agyMetaDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(promptPath, promptContent, { mode: 0o600 });
+
+    let streamsClosed = false;
+    const stdoutStream = fs.createWriteStream(paths.stdoutLogPath, { flags: 'a', mode: 0o600 });
+    const stderrStream = fs.createWriteStream(paths.stderrLogPath, { flags: 'a', mode: 0o600 });
+    const eventTraceStream = fs.createWriteStream(paths.eventStreamLogPath, { flags: 'a', mode: 0o600 });
+    for (const s of [stdoutStream, stderrStream, eventTraceStream]) {
+      s.on('error', (streamErr) => {
+        console.error(`[worker] Log stream error for ${session.job.job_uuid}:`, streamErr);
+      });
+    }
+    const closeStreams = () => {
+      if (streamsClosed) return;
+      streamsClosed = true;
+      for (const s of [stdoutStream, stderrStream, eventTraceStream]) {
+        try {
+          if (!s.destroyed) s.end();
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const instance = await this.cliAdapter.spawnSession({
+      executablePath: this.config.agy.executablePath,
+      workspaceDir: paths.workspaceDir,
+      modelTier: this.config.agy.defaultModel,
+      promptFilePath: promptPath,
+      sessionTimeoutSec: this.config.agy.sessionTimeoutSec,
+      extraFlags: ['--continue', ...this.config.agy.extraFlags],
+      environment: {
+        JOBAUTOM_SESSION_NONCE: session.sessionNonce,
+        JOBAUTOM_WORKSPACE_DIR: paths.workspaceDir,
+      },
+    });
+
+    session.instance = instance;
+    session.closeStreams = closeStreams;
+
+    if (instance.pid && Number.isInteger(instance.pid) && instance.pid > 0 && instance.pid !== process.pid) {
+      try {
+        this.db
+          .prepare('UPDATE queue_jobs SET worker_pid = ? WHERE job_uuid = ? AND lease_epoch = ?')
+          .run(instance.pid, session.job.job_uuid, session.leaseEpoch);
+      } catch {
+        // Best-effort
+      }
+    }
+
+    this.attachSessionMonitoring(
+      session,
+      stdoutStream,
+      stderrStream,
+      eventTraceStream,
+      closeStreams,
+      () => streamsClosed
+    );
+  }
+
+  private attachSessionMonitoring(
+    session: ActiveSession,
+    stdoutStream: fs.WriteStream | undefined,
+    stderrStream: fs.WriteStream | undefined,
+    eventTraceStream: fs.WriteStream | undefined,
+    closeStreams: () => void,
+    isStreamsClosed: () => boolean
+  ): void {
+      const job = session.job;
+      const leaseEpoch = session.leaseEpoch;
+      const instance = session.instance;
+      const parser = new EventStreamParser(session.sessionNonce, true);
 
       // Start child process-tree RSS watchdog (TC-19)
       if (instance.pid && instance.pid > 0 && instance.pid !== process.pid && this.config.telemetry.maxWorkerRssMb > 0) {
@@ -929,7 +1036,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
       parser.on('progress', (msg: string) => {
         enqueueEvent(async () => {
           if (session.securityAborted) return;
-          if (!streamsClosed) {
+          if (!isStreamsClosed()) {
             eventTraceStream?.write(JSON.stringify({ ts: new Date().toISOString(), type: 'PROGRESS', msg }) + '\n');
           }
           const latest = this.queueRepo.getByUuid(job.job_uuid) ?? session.job;
@@ -955,7 +1062,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
       parser.on('awaiting_input', (reason: string) => {
         enqueueEvent(async () => {
           if (session.securityAborted) return;
-          if (!streamsClosed) {
+          if (!isStreamsClosed()) {
             eventTraceStream?.write(
               JSON.stringify({ ts: new Date().toISOString(), type: 'AWAITING_INPUT', reason }) + '\n'
             );
@@ -967,7 +1074,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
       parser.on('checkpoint', () => {
         enqueueEvent(async () => {
           if (session.securityAborted) return;
-          if (!streamsClosed) {
+          if (!isStreamsClosed()) {
             eventTraceStream?.write(JSON.stringify({ ts: new Date().toISOString(), type: 'CHECKPOINT' }) + '\n');
           }
           await this.handleCheckpoint(session);
@@ -978,7 +1085,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
         session.completionReceived = true;
         enqueueEvent(async () => {
           if (session.securityAborted) return;
-          if (!streamsClosed) {
+          if (!isStreamsClosed()) {
             eventTraceStream?.write(JSON.stringify({ ts: new Date().toISOString(), type: 'COMPLETED' }) + '\n');
           }
           await this.handleCompleted(session);
@@ -988,7 +1095,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
       parser.on('fatal_error', (reason: string) => {
         enqueueEvent(async () => {
           if (session.securityAborted) return;
-          if (!streamsClosed) {
+          if (!isStreamsClosed()) {
             eventTraceStream?.write(
               JSON.stringify({ ts: new Date().toISOString(), type: 'FATAL_ERROR', reason }) + '\n'
             );
@@ -999,7 +1106,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
 
       instance.events.on('stdout', (chunk: Buffer | string) => {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
-        if (!streamsClosed) stdoutStream?.write(buf);
+        if (!isStreamsClosed()) stdoutStream?.write(buf);
         const text = buf.toString('utf8');
         if (checkOutputForLeak(text, 'stdout')) return;
         parser.processChunk(buf);
@@ -1007,7 +1114,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
 
       instance.events.on('stderr', (chunk: Buffer | string) => {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
-        if (!streamsClosed) stderrStream?.write(buf);
+        if (!isStreamsClosed()) stderrStream?.write(buf);
         checkOutputForLeak(buf.toString('utf8'), 'stderr');
       });
 
@@ -1018,7 +1125,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
         }
         const remaining = parser.flush();
         for (const ev of remaining) {
-          if (ev.type !== 'LOG' && !streamsClosed) {
+          if (ev.type !== 'LOG' && !isStreamsClosed()) {
             eventTraceStream?.write(JSON.stringify({ ts: new Date().toISOString(), ...ev }) + '\n');
           }
         }
@@ -1075,25 +1182,6 @@ export class WorkerDaemon implements SolverWorkerBridge {
           }
         });
       });
-    } catch (err: any) {
-      closeStreams();
-      this.activeSession = undefined;
-      if (err instanceof ConflictError || err instanceof StaleLeaseError) {
-        console.warn(`[worker] Fencing conflict for job ${job.job_uuid}: ${err.message}`);
-        return;
-      }
-      try {
-        this.queueRepo.recordFailureAndScheduleRetry({
-          jobUuid: job.job_uuid,
-          actor: 'SYSTEM',
-          reason: `Execution prep error: ${err?.message ?? err}`,
-          expectedWorkerId: workerId,
-          expectedLeaseEpoch: leaseEpoch,
-        });
-      } catch {
-        // Ignore if already transitioned
-      }
-    }
   }
 
   private scanWorkspaceLogsForLeaks(session: ActiveSession): void {
@@ -1396,7 +1484,15 @@ export class WorkerDaemon implements SolverWorkerBridge {
     session.submitStartTime = Date.now();
     session.humanWaitStartTime = null;
 
-    await session.instance.sendInput(`APPROVE_SUBMISSION:${submitToken}`);
+    if (session.instance.isAlive) {
+      await session.instance.sendInput(`APPROVE_SUBMISSION:${submitToken}`);
+    } else {
+      await this.resumeAgyTurn(
+        session,
+        'resume_submit.md',
+        `[AUTHORIZATION GRANTED]\nA human administrator has authorized final submission.\nSubmit the prepared application NOW using authorization token APPROVE_SUBMISSION:${submitToken}, save screenshots/submission_receipt.png, and output:\n[JOB_EVENT:${session.sessionNonce}] [[JOB_COMPLETED_SUCCESSFULLY]]\n`
+      );
+    }
   }
 
   async forwardResolveGuidance(jobUuid: string, instructions: string): Promise<boolean> {
@@ -1404,12 +1500,17 @@ export class WorkerDaemon implements SolverWorkerBridge {
       return false;
     }
     const session = this.activeSession;
-    if (!session.instance.isAlive) {
-      return false;
-    }
     session.humanWaitStartTime = null;
     session.startTime = Date.now();
-    await session.instance.sendInput(instructions);
+    if (session.instance.isAlive) {
+      await session.instance.sendInput(instructions);
+    } else {
+      await this.resumeAgyTurn(
+        session,
+        'resume_guidance.md',
+        `[OPERATOR GUIDANCE]\n${instructions}\n\nApply this guidance to the current application in this workspace. When ready for final pre-submission review, output:\n[JOB_EVENT:${session.sessionNonce}] [[JOB_CHECKPOINT_VERIFICATION_REQUIRED]]\n`
+      );
+    }
     return true;
   }
 
@@ -1651,6 +1752,15 @@ export class WorkerDaemon implements SolverWorkerBridge {
     }
 
     try {
+      const wsPaths = this.workspaceManager.getWorkspacePaths(job.job_uuid);
+      if (fs.existsSync(wsPaths.stderrLogPath)) {
+        const stderrText = fs.readFileSync(wsPaths.stderrLogPath, 'utf8').trim();
+        if (stderrText) {
+          const tail = scrubSecrets(stderrText.slice(-400));
+          console.error(`[worker] stderr tail for ${job.job_uuid}: ${tail}`);
+        }
+      }
+
       const updated = this.queueRepo.recordFailureAndScheduleRetry({
         jobUuid: job.job_uuid,
         actor: 'SYSTEM',
@@ -1687,6 +1797,15 @@ export class WorkerDaemon implements SolverWorkerBridge {
     }
 
     try {
+      const wsPaths = this.workspaceManager.getWorkspacePaths(job.job_uuid);
+      if (fs.existsSync(wsPaths.stderrLogPath)) {
+        const stderrText = fs.readFileSync(wsPaths.stderrLogPath, 'utf8').trim();
+        if (stderrText) {
+          const tail = scrubSecrets(stderrText.slice(-400));
+          console.error(`[worker] stderr tail for ${job.job_uuid}: ${tail}`);
+        }
+      }
+
       const updated = this.queueRepo.recordFailureAndScheduleRetry({
         jobUuid: job.job_uuid,
         actor: 'TIMEOUT',

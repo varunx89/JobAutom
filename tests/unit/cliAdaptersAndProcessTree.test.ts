@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { SubprocessAgyAdapter } from '../../src/adapters/cli/agyAdapter.ts';
+import { buildAgyCliArgs, SubprocessAgyAdapter } from '../../src/adapters/cli/agyAdapter.ts';
 import { FakeAgyAdapter } from '../../src/adapters/cli/fakeAgyAdapter.ts';
 import {
   getProcessTreeRssMb,
@@ -121,5 +121,46 @@ test('FakeAgyAdapter: Unrestricted Mode, Safe Undefined PID & Deterministic SUBM
     assert.equal(exitCode, 137);
   } finally {
     fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});
+
+test('buildAgyCliArgs: uses -p prompt text (never --prompt-file) and --dangerously-skip-permissions for agy binary', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jobautom-args-test-'));
+  try {
+    const promptPath = path.join(tmpDir, 'system_prompt.md');
+    fs.writeFileSync(promptPath, 'Execute job application workflow', 'utf8');
+
+    const agyArgs = buildAgyCliArgs({
+      executablePath: '/home/ubuntu/.local/bin/agy',
+      workspaceDir: tmpDir,
+      modelTier: 'gemini-4-hydrogen-medium',
+      promptFilePath: promptPath,
+      sessionTimeoutSec: 600,
+      extraFlags: ['--continue'],
+    });
+    assert.equal(agyArgs.includes('--prompt-file'), false);
+    assert.deepEqual(agyArgs, [
+      '--model',
+      'gemini-4-hydrogen-medium',
+      '-p',
+      'Execute job application workflow',
+      '--dangerously-skip-permissions',
+      '--continue',
+    ]);
+
+    const hugePromptPath = path.join(tmpDir, 'huge_prompt.md');
+    fs.writeFileSync(hugePromptPath, 'x'.repeat(70_000), 'utf8');
+    const hugeArgs = buildAgyCliArgs({
+      executablePath: 'agy',
+      workspaceDir: tmpDir,
+      modelTier: 'inherit',
+      promptFilePath: hugePromptPath,
+      sessionTimeoutSec: 600,
+    });
+    assert.equal(hugeArgs[0], '-p');
+    assert.match(hugeArgs[1], /Read and follow every instruction in/);
+    assert.equal(hugeArgs.includes('--model'), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

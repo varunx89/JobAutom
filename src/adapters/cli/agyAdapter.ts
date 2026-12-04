@@ -113,6 +113,49 @@ function resolveExecutableOnPath(executablePath: string): string | null {
   return null;
 }
 
+const MAX_INLINE_PROMPT_BYTES = 65_536;
+
+/**
+ * Builds the CLI argument vector for spawning `agy` (or a compatible test fixture).
+ * Uses `-p <prompt>` (supported by real `agy` headless mode) instead of `--prompt-file`,
+ * and enables `--dangerously-skip-permissions` for headless `agy` runs unless overridden.
+ */
+export function buildAgyCliArgs(config: AgySessionConfig): string[] {
+  const args: string[] = [];
+  if (config.modelTier && config.modelTier !== 'inherit') {
+    args.push('--model', config.modelTier);
+  }
+  if (config.promptFilePath) {
+    let promptArg: string | undefined;
+    try {
+      const content = fs.readFileSync(config.promptFilePath, 'utf8');
+      if (Buffer.byteLength(content, 'utf8') <= MAX_INLINE_PROMPT_BYTES) {
+        promptArg = content;
+      } else {
+        promptArg = `Read and follow every instruction in ${config.promptFilePath}`;
+      }
+    } catch {
+      promptArg = `Read and follow every instruction in ${config.promptFilePath}`;
+    }
+    args.push('-p', promptArg);
+  }
+
+  const exeBase = path.basename(config.executablePath).replace(/\.exe$/i, '').toLowerCase();
+  const extraFlags = (config.extraFlags ?? []).filter(
+    (flag): flag is string => typeof flag === 'string' && !flag.includes('\0')
+  );
+
+  if (
+    exeBase === 'agy' &&
+    !extraFlags.some((f) => f === '--dangerously-skip-permissions' || f === '--mode' || f.startsWith('--mode='))
+  ) {
+    args.push('--dangerously-skip-permissions');
+  }
+
+  args.push(...extraFlags);
+  return args;
+}
+
 /**
  * Concrete Subprocess Adapter for antigravity-cli.
  * Executes CLI safely using argument arrays with ZERO shell string concatenation.
@@ -136,20 +179,7 @@ export class SubprocessAgyAdapter implements AgySessionAdapter {
     const events = new EventEmitter();
     const sessionId = `agy-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
-    const args: string[] = [];
-    if (config.modelTier && config.modelTier !== 'inherit') {
-      args.push('--model', config.modelTier);
-    }
-    if (config.promptFilePath) {
-      args.push('--prompt-file', config.promptFilePath);
-    }
-    if (config.extraFlags) {
-      for (const flag of config.extraFlags) {
-        if (typeof flag === 'string' && !flag.includes('\0')) {
-          args.push(flag);
-        }
-      }
-    }
+    const args = buildAgyCliArgs(config);
 
     const sessionNonce = config.environment?.['JOBAUTOM_SESSION_NONCE'] ?? sessionId;
     const sanitizedEnv = buildSanitizedEnv(

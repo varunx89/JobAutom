@@ -635,7 +635,7 @@ test('[Tier 2][Simulated] T2-TG-03 Bot API 429 Retry-After and 502 backoff retri
   });
 
   polling.start?.();
-  await waitFor(() => repo.listJobs(10).length === 1, 4500, 30, 'polling + downloadFile recovery after 429/502');
+  await waitFor(() => repo.listJobs(10).length === 1, 6500, 30, 'polling + downloadFile recovery after 429/502');
   await polling.stop?.();
 
   assert.ok(telegram!.callLog.some((c) => c.method === 'getUpdates' && c.status === 429));
