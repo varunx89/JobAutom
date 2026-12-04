@@ -306,6 +306,57 @@ async function main() {
     process.exit(0);
   }
 
+  if (scenario === 'SINGLE_TURN_EXIT_AWAITING_INPUT_THEN_RESOLVE') {
+    const argv = process.argv.slice(2);
+    const convIdx = argv.indexOf('--conversation');
+    const seenConvId = convIdx !== -1 ? argv[convIdx + 1] : undefined;
+    const isContinue = argv.includes('--continue');
+    const fixedConvId = 'conv-fixture-singleturn-001';
+
+    const emitDelta = (text) => {
+      process.stdout.write(
+        JSON.stringify({
+          event: 'step_update',
+          step_update: { step_type: 'agent_response', text_delta: text },
+        }) + '\n'
+      );
+    };
+
+    process.stdout.write(JSON.stringify({ event: 'init', conversation_id: fixedConvId }) + '\n');
+
+    if (promptContent && promptContent.includes('[OPERATOR GUIDANCE]')) {
+      if (seenConvId !== fixedConvId && !isContinue) {
+        process.stderr.write('Missing --conversation or --continue on resolve resume\n');
+        process.exit(2);
+      }
+      const guidanceMatch = promptContent.match(/\[OPERATOR GUIDANCE\]\n([\s\S]*?)\n\nApply this guidance/);
+      writeEvidenceArtifacts(workspaceDir, {
+        resolved_guidance: guidanceMatch ? guidanceMatch[1].trim() : promptContent,
+        resumed_conv_id: seenConvId || 'continue',
+      });
+      emitDelta(formatEvent(nonce, '[[JOB_CHECKPOINT_VERIFICATION_REQUIRED]]') + '\n');
+      process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '' } }) + '\n');
+      process.exit(0);
+    }
+
+    if (promptContent && promptContent.includes('[AUTHORIZATION GRANTED]')) {
+      if (seenConvId !== fixedConvId && !isContinue) {
+        process.stderr.write('Missing --conversation or --continue on submit resume\n');
+        process.exit(2);
+      }
+      ensureDir(path.join(workspaceDir, 'artifacts'));
+      fs.writeFileSync(path.join(workspaceDir, 'artifacts', 'submission_receipt.png'), buildValidMinimalPng());
+      emitDelta(formatEvent(nonce, '[[JOB_COMPLETED_SUCCESSFULLY]]') + '\n');
+      process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '' } }) + '\n');
+      process.exit(0);
+    }
+
+    emitDelta(formatEvent(nonce, '[[JOB_PROGRESS: Analyzing form fields]]') + '\n');
+    emitDelta(formatEvent(nonce, '[[JOB_AWAITING_INPUT: Missing Google Drive resume URL]]') + '\n');
+    process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '' } }) + '\n');
+    process.exit(0);
+  }
+
   if (scenario === 'AWAITING_INPUT_THEN_RESOLVE') {
     const waiter = createLineWaiter();
     process.stdout.write(

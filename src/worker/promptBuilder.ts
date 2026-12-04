@@ -101,7 +101,13 @@ export function buildSystemPrompt(
       ? `4. CHANNEL ROUTING GATE (${routeDecision.route}): ${routeDecision.reason} Prepare the tailored resume in working/resume.pdf and write operator notes to artifacts/Remarks.md, then emit ${tokenPrefix}[[JOB_AWAITING_INPUT: Manual review required for ${routeDecision.route}]] or stop at checkpoint WITHOUT attempting autonomous form submission.`
       : `4. CHANNEL ROUTING (${routeDecision.route}): ${routeDecision.reason}`;
 
-  return `# AGY EXECUTION DIRECTIVE: AUTOMATED JOB APPLICATION
+  const titleShortId = safeJobUuid ? safeJobUuid.slice(0, 8) : 'UNKNOWN';
+  const titleCompany = safeCompany || 'Unknown';
+  const titleRole = safeRole || 'Application';
+
+  return `# #JOB-${titleShortId} | ${titleCompany} — ${titleRole}
+
+## AGY EXECUTION DIRECTIVE: AUTOMATED JOB APPLICATION
 
 ## SESSION AUTHENTICATION
 Session Nonce: ${safeNonce || 'NONE'}

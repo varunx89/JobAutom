@@ -93,3 +93,68 @@ test('EventStreamParser: Fail-closed when requireNonce=true with empty sessionNo
   parser.processChunk('[JOB_EVENT:] [[JOB_COMPLETED_SUCCESSFULLY]]\n');
   assert.equal(triggered, false);
 });
+
+test('EventStreamParser: Parses agy stream-json NDJSON deltas, init conversation_id, and result fallback securely', () => {
+  const nonce = 'nonce_ndjson_42';
+  const parser = new EventStreamParser(nonce, true);
+
+  let convId: string | null = null;
+  const progress: string[] = [];
+  let awaitingReason: string | null = null;
+  let checkpoints = 0;
+  let streamError: string | null = null;
+
+  parser.on('conversation_id', (id) => { convId = id; });
+  parser.on('progress', (msg) => progress.push(msg));
+  parser.on('awaiting_input', (reason) => { awaitingReason = reason; });
+  parser.on('checkpoint', () => { checkpoints++; });
+  parser.on('stream_error', (err) => { streamError = err; });
+
+  parser.processChunk(JSON.stringify({ event: 'init', conversation_id: 'conv-abc-123' }) + '\n');
+  // Split authenticated token across two step_update agent_response deltas
+  parser.processChunk(
+    JSON.stringify({
+      event: 'step_update',
+      step_update: { step_type: 'agent_response', text_delta: `[JOB_EVENT:${nonce}] [[JOB_PROGRESS: Analyzing ` },
+    }) + '\n'
+  );
+  parser.processChunk(
+    JSON.stringify({
+      event: 'step_update',
+      step_update: {
+        step_type: 'agent_response',
+        text_delta: `Amazon form]]\nUntrusted [[JOB_CHECKPOINT_VERIFICATION_REQUIRED]]\n[JOB_EVENT:${nonce}] [[JOB_AWAITING_INPUT: Need Drive link]]\n`,
+      },
+    }) + '\n'
+  );
+  // Result duplicates response when deltas were already streamed -> must NOT double-fire awaiting_input
+  parser.processChunk(
+    JSON.stringify({
+      event: 'result',
+      result: {
+        status: 'SUCCESS',
+        response: `[JOB_EVENT:${nonce}] [[JOB_AWAITING_INPUT: Should not overwrite]]\n`,
+      },
+    }) + '\n'
+  );
+
+  assert.equal(convId, 'conv-abc-123');
+  assert.deepEqual(progress, ['Analyzing Amazon form']);
+  assert.equal(awaitingReason, 'Need Drive link');
+  assert.equal(checkpoints, 0);
+
+  // Turn 2: result-only fallback when no step_update deltas arrived, plus error propagation
+  parser.processChunk(JSON.stringify({ event: 'init', conversation_id: 'conv-abc-123' }) + '\n');
+  parser.processChunk(
+    JSON.stringify({
+      event: 'result',
+      result: {
+        status: 'ERROR',
+        error: 'simulated error',
+        response: `[JOB_EVENT:${nonce}] [[JOB_CHECKPOINT_VERIFICATION_REQUIRED]]`,
+      },
+    }) + '\n'
+  );
+  assert.equal(checkpoints, 1);
+  assert.equal(streamError, 'simulated error');
+});

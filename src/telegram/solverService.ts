@@ -14,6 +14,7 @@ import { parseSlashCommand } from './parser.ts';
 import type { InlineKeyboardMarkup, TelegramCallbackQuery, TelegramMessage } from './types.ts';
 
 export interface SolverWorkerBridge {
+  beginResuming?(jobUuid: string): void;
   approveSubmission?(
     jobUuid: string,
     adminId: number,
@@ -1006,6 +1007,8 @@ export class SolverService {
       };
     }
 
+    this.workerDaemon?.beginResuming?.(targetJob.job_uuid);
+
     try {
       this.queueRepo.transition({
         jobUuid: targetJob.job_uuid,
@@ -1039,7 +1042,43 @@ export class SolverService {
     }
 
     if (this.workerDaemon?.forwardResolveGuidance) {
-      await this.workerDaemon.forwardResolveGuidance(targetJob.job_uuid, trimmedNotes).catch(() => false);
+      let forwarded = false;
+      let forwardError: string | undefined;
+      try {
+        forwarded = await this.workerDaemon.forwardResolveGuidance(targetJob.job_uuid, trimmedNotes);
+      } catch (err: any) {
+        forwardError = err?.message || String(err);
+        console.error(`[solver] forwardResolveGuidance failed for ${targetJob.job_uuid}:`, err);
+      }
+
+      if (!forwarded) {
+        try {
+          const latest = this.queueRepo.getByUuid(targetJob.job_uuid);
+          if (latest && latest.status === CanonicalState.RUNNING) {
+            this.queueRepo.transition({
+              jobUuid: targetJob.job_uuid,
+              fromStatus: CanonicalState.RUNNING,
+              toStatus: targetJob.status,
+              actor: 'SYSTEM',
+              reason: `Failed to resume worker after /resolve: ${forwardError || 'worker session unavailable'}`,
+            });
+          }
+        } catch {
+          // Best-effort rollback
+        }
+        await this.sendMessageWithReplyFallback(
+          chatId,
+          `⚠️ <b>Failed to Resume Worker:</b> <code>#JOB-${escapeHtml(targetJob.job_uuid.slice(0, 8))}</code> could not receive instructions (${escapeHtml(forwardError || 'no active session')}). Job remains in <code>${escapeHtml(targetJob.status)}</code>.`,
+          replyToMessageId
+        );
+        return {
+          handled: true,
+          command: '/resolve',
+          jobUuid: targetJob.job_uuid,
+          success: false,
+          reason: forwardError || 'Worker guidance dispatch failed',
+        };
+      }
     }
 
     await this.sendMessageWithReplyFallback(

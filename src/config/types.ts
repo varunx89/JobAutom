@@ -41,6 +41,7 @@ export interface AgyCliConfig {
   submitTimeoutSec: number;
   strictSubmissionBoundary: boolean;
   extraFlags: string[];
+  remoteSyncCmd?: string;
 }
 
 export interface SkillsConfig {

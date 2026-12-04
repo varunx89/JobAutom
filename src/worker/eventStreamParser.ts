@@ -25,6 +25,8 @@ function timingSafeNonceEquals(expected: string, actual: string): boolean {
 
 export class EventStreamParser extends EventEmitter {
   private lineBuffer: string = '';
+  private streamTextBuffer: string = '';
+  private sawStreamDeltas: boolean = false;
   private readonly sessionNonce: string;
   private readonly decoder: StringDecoder;
   /** If true, all structural tokens must be prefixed at line start with the authenticated session nonce */
@@ -50,12 +52,13 @@ export class EventStreamParser extends EventEmitter {
   flush(): StreamEvent[] {
     const remainingDecoded = this.decoder.end();
     this.lineBuffer += remainingDecoded;
-    if (this.lineBuffer.length === 0) return [];
-
-    const trailing = this.lineBuffer;
-    this.lineBuffer = '';
     const events: StreamEvent[] = [];
-    this.processSingleLine(trailing, events);
+    if (this.lineBuffer.length > 0) {
+      const trailing = this.lineBuffer;
+      this.lineBuffer = '';
+      this.processSingleLine(trailing, events);
+    }
+    this.flushStreamTextBuffer(events);
     return events;
   }
 
@@ -115,6 +118,86 @@ export class EventStreamParser extends EventEmitter {
     const trimmed = line.trim();
     if (trimmed.length === 0) return;
 
+    if (trimmed.startsWith('{') && this.tryProcessStreamJsonLine(trimmed, events)) {
+      return;
+    }
+
+    this.evaluateTextLine(line, trimmed, events);
+  }
+
+  private tryProcessStreamJsonLine(trimmed: string, events: StreamEvent[]): boolean {
+    let parsed: Record<string, any>;
+    try {
+      const candidate = JSON.parse(trimmed);
+      if (!candidate || typeof candidate !== 'object' || typeof candidate.event !== 'string') {
+        return false;
+      }
+      parsed = candidate as Record<string, any>;
+    } catch {
+      return false;
+    }
+
+    if (parsed.event === 'init') {
+      this.sawStreamDeltas = false;
+      this.streamTextBuffer = '';
+      if (typeof parsed.conversation_id === 'string' && parsed.conversation_id.trim()) {
+        this.emit('conversation_id', parsed.conversation_id.trim());
+      }
+      return true;
+    }
+
+    if (parsed.event === 'step_update' && parsed.step_update && typeof parsed.step_update === 'object') {
+      const su = parsed.step_update as Record<string, any>;
+      if (
+        su.step_type === 'agent_response' &&
+        typeof su.text_delta === 'string' &&
+        su.text_delta.length > 0
+      ) {
+        this.sawStreamDeltas = true;
+        this.feedStreamText(su.text_delta, events);
+      }
+      return true;
+    }
+
+    if (parsed.event === 'result' && parsed.result && typeof parsed.result === 'object') {
+      const res = parsed.result as Record<string, any>;
+      if (!this.sawStreamDeltas && typeof res.response === 'string' && res.response.length > 0) {
+        this.feedStreamText(res.response, events);
+      }
+      this.flushStreamTextBuffer(events);
+      if (res.status === 'ERROR' && typeof res.error === 'string' && res.error.trim()) {
+        this.emit('stream_error', res.error.trim());
+      }
+      return true;
+    }
+
+    return false;
+  }
+
+  private feedStreamText(textDelta: string, events: StreamEvent[]): void {
+    this.streamTextBuffer += textDelta;
+    const lines = this.streamTextBuffer.split('\n');
+    this.streamTextBuffer = lines.pop() ?? '';
+    for (const part of lines) {
+      const clean = part.replace(/\r$/, '');
+      const trimmed = clean.trim();
+      if (trimmed.length > 0) {
+        this.evaluateTextLine(clean, trimmed, events);
+      }
+    }
+  }
+
+  private flushStreamTextBuffer(events: StreamEvent[]): void {
+    if (this.streamTextBuffer.length === 0) return;
+    const trailing = this.streamTextBuffer.replace(/\r$/, '');
+    this.streamTextBuffer = '';
+    const trimmed = trailing.trim();
+    if (trimmed.length > 0) {
+      this.evaluateTextLine(trailing, trimmed, events);
+    }
+  }
+
+  private evaluateTextLine(line: string, trimmed: string, events: StreamEvent[]): void {
     const { authenticated, content } = this.authenticateLine(trimmed);
 
     if (authenticated) {

@@ -246,6 +246,10 @@ export function loadConfig(overrides: DeepPartial<AppConfig> = {}): AppConfig {
     extraFlags: process.env.AGY_EXTRA_FLAGS
       ? process.env.AGY_EXTRA_FLAGS.split(' ').filter(Boolean)
       : (fileCfg.agy?.extraFlags ?? []),
+    remoteSyncCmd:
+      process.env.AGY_REMOTE_SYNC_CMD !== undefined
+        ? process.env.AGY_REMOTE_SYNC_CMD.trim() || undefined
+        : (fileCfg.agy?.remoteSyncCmd?.trim() || undefined),
   };
 
   const skills: SkillsConfig = {

@@ -117,8 +117,8 @@ const MAX_INLINE_PROMPT_BYTES = 65_536;
 
 /**
  * Builds the CLI argument vector for spawning `agy` (or a compatible test fixture).
- * Uses `-p <prompt>` (supported by real `agy` headless mode) instead of `--prompt-file`,
- * and enables `--dangerously-skip-permissions` for headless `agy` runs unless overridden.
+ * Uses `-p <prompt>` + `--output-format stream-json` + `--dangerously-skip-permissions`
+ * for real `agy` headless runs unless overridden via `extraFlags`.
  */
 export function buildAgyCliArgs(config: AgySessionConfig): string[] {
   const args: string[] = [];
@@ -145,11 +145,17 @@ export function buildAgyCliArgs(config: AgySessionConfig): string[] {
     (flag): flag is string => typeof flag === 'string' && !flag.includes('\0')
   );
 
-  if (
-    exeBase === 'agy' &&
-    !extraFlags.some((f) => f === '--dangerously-skip-permissions' || f === '--mode' || f.startsWith('--mode='))
-  ) {
-    args.push('--dangerously-skip-permissions');
+  if (exeBase === 'agy') {
+    if (!extraFlags.some((f) => f === '--output-format' || f.startsWith('--output-format='))) {
+      args.push('--output-format', 'stream-json');
+    }
+    if (
+      !extraFlags.some(
+        (f) => f === '--dangerously-skip-permissions' || f === '--mode' || f.startsWith('--mode=')
+      )
+    ) {
+      args.push('--dangerously-skip-permissions');
+    }
   }
 
   args.push(...extraFlags);

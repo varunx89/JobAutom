@@ -739,6 +739,192 @@ test('[Tier 1][Simulated] T1-E2E-03 Worker AWAITING_INPUT -> Solver /resolve -> 
   );
 });
 
+test('[Tier 1][Simulated] T1-E2E-03b Single-turn -p exit -> /resolve resume (--conversation + agyDir) -> /done -> DONE + rollback guard', async (t) => {
+  const { env, telegram } = await setupTier1Env(t, { withTelegram: true });
+  env.writeConfig({
+    telegramApiBaseUrl: telegram!.baseUrl,
+    agyExecutablePath: getAgyFixtureBinPath(),
+    agyLaunchAdapter: 'subprocess',
+  });
+  env.writeCandidateProfile();
+
+  const db = env.trackDatabase(getDatabaseConnection(env.databasePath));
+  runMigrations(db);
+  const repo = new QueueRepository(db);
+
+  const config = loadConfig({
+    paths: {
+      jobautomRoot: env.rootDir,
+      dataDir: env.dataDir,
+      workspaceRoot: env.workspaceRoot,
+      archiveDir: env.archiveDir,
+      resumesDir: env.resumesDir,
+      configDir: env.configDir,
+      databasePath: env.databasePath,
+    },
+    telegram: {
+      apiBaseUrl: telegram!.baseUrl,
+      ingestionBotToken: TEST_IDS.INGESTION_TOKEN,
+      solverBotToken: TEST_IDS.SOLVER_TOKEN,
+      primaryChatId: TEST_IDS.PRIMARY_CHAT_ID,
+      solverChatId: TEST_IDS.SOLVER_CHAT_ID,
+      adminUserIds: [TEST_IDS.ADMIN_USER_1],
+      masterAdminUserIds: [TEST_IDS.MASTER_ADMIN_USER],
+    } as any,
+    agy: {
+      executablePath: getAgyFixtureBinPath(),
+      launchAdapter: 'subprocess',
+      defaultModel: 'inherit',
+      sessionTimeoutSec: 30,
+      submitTimeoutSec: 30,
+      strictSubmissionBoundary: true,
+      extraFlags: [],
+    } as any,
+    telemetry: {
+      provider: 'os_module',
+      minFreeRamMb: 64,
+      maxWorkerRssMb: 1024,
+      maxSocTempCelsius: 75,
+      sensorsSupported: false,
+    },
+  });
+
+  const jobUuid = crypto.randomUUID();
+  const payload = {
+    job_uuid: jobUuid,
+    company_name: 'Amazon Referral Co',
+    role_title: 'Software Engineer',
+    channel_type: 'GOOGLE_FORM',
+    application_target: { web_url: 'https://docs.google.com/forms/d/e/1FAIpQLSfSingleTurn/viewform' },
+    provenance: {
+      telegram_chat_id: TEST_IDS.PRIMARY_CHAT_ID,
+      telegram_message_id: 311,
+      captured_at: new Date().toISOString(),
+    },
+  };
+  repo.enqueue({
+    jobUuid,
+    telegramChatId: TEST_IDS.PRIMARY_CHAT_ID,
+    telegramMessageId: 312,
+    telegramUserId: TEST_IDS.ADMIN_USER_1,
+    dedupHash: 'dedup_single_turn_' + jobUuid,
+    companyName: payload.company_name,
+    roleTitle: payload.role_title,
+    applicationUrl: payload.application_target.web_url,
+    channelType: payload.channel_type,
+    canonicalPayloadJson: JSON.stringify(payload),
+    rawJobPostText: JD_CORPUS.GOOGLE_FORM,
+  });
+
+  const wsDir = path.join(env.workspaceRoot, jobUuid);
+  writeAgyScenarioConfig(wsDir, { scenario: 'SINGLE_TURN_EXIT_AWAITING_INPUT_THEN_RESOLVE' });
+
+  const worker = new WorkerDaemon(db, config);
+  t.after(async () => { await worker.stop(); });
+  const solver = new SolverService(db, config, undefined, worker);
+  solver.setWorkerDaemon(worker);
+
+  // Fast 25ms loop to aggressively stress-test step() vs /resolve race safety
+  worker.start(25);
+
+  await waitFor(
+    () => repo.getByUuid(jobUuid)?.status === CanonicalState.AWAITING_INPUT,
+    6000,
+    25,
+    'single-turn AWAITING_INPUT state'
+  );
+
+  // Brief wait to ensure Turn 1 subprocess fully exited (isAlive=false)
+  await new Promise((r) => setTimeout(r, 100));
+
+  const resolveRes = await solver.handleSolverMessage(
+    buildTelegramMessage({
+      messageId: 911,
+      chatId: TEST_IDS.SOLVER_CHAT_ID,
+      userId: TEST_IDS.ADMIN_USER_1,
+      text: `/resolve #JOB-${jobUuid.slice(0, 8)} Drive link https://drive.google.com/file/d/abc/view`,
+    }) as any
+  );
+  assert.equal(resolveRes.success, true);
+
+  try {
+    await waitFor(
+      () => repo.getByUuid(jobUuid)?.status === CanonicalState.PAUSED_WAITING_VERIFICATION,
+      8000,
+      25,
+      'single-turn re-checkpoint after /resolve'
+    );
+  } catch (err: any) {
+    const row = repo.getByUuid(jobUuid);
+    const stderrLog = fs.existsSync(path.join(wsDir, 'logs', 'agy_stderr.log'))
+      ? fs.readFileSync(path.join(wsDir, 'logs', 'agy_stderr.log'), 'utf8')
+      : '';
+    const stdoutLog = fs.existsSync(path.join(wsDir, 'logs', 'agy_stdout.log'))
+      ? fs.readFileSync(path.join(wsDir, 'logs', 'agy_stdout.log'), 'utf8')
+      : '';
+    throw new Error(
+      `${err?.message} | dbStatus=${row?.status} retry=${row?.retry_count} err=${row?.error_reason} stderr=${stderrLog} stdout=${stdoutLog.slice(-400)}`
+    );
+  }
+
+  const summaryPath = path.join(wsDir, 'artifacts', 'pre_submission_summary.json');
+  const summary = JSON.parse(fs.readFileSync(summaryPath, 'utf8'));
+  assert.match(String(summary.resolved_guidance ?? ''), /drive\.google\.com/);
+  assert.equal(summary.resumed_conv_id, 'conv-fixture-singleturn-001');
+
+  await new Promise((r) => setTimeout(r, 100));
+
+  const doneRes = await solver.handleSolverMessage(
+    buildTelegramMessage({
+      messageId: 912,
+      chatId: TEST_IDS.SOLVER_CHAT_ID,
+      userId: TEST_IDS.ADMIN_USER_1,
+      text: `/done #JOB-${jobUuid.slice(0, 8)}`,
+    }) as any
+  );
+  assert.equal(doneRes.success, true);
+
+  await waitFor(
+    () => repo.getByUuid(jobUuid)?.status === CanonicalState.DONE,
+    6000,
+    25,
+    'single-turn final DONE after /done'
+  );
+
+  // Also verify failed /resolve dispatch rolls back cleanly without falsely confirming injection
+  const job2Uuid = crypto.randomUUID();
+  repo.enqueue({
+    jobUuid: job2Uuid,
+    telegramChatId: TEST_IDS.PRIMARY_CHAT_ID,
+    telegramMessageId: 313,
+    telegramUserId: TEST_IDS.ADMIN_USER_1,
+    dedupHash: 'dedup_rollback_' + job2Uuid,
+    companyName: 'RollbackCo',
+    roleTitle: 'SDE',
+    channelType: 'GOOGLE_FORM',
+    canonicalPayloadJson: JSON.stringify({ ...payload, job_uuid: job2Uuid }),
+  });
+  repo.dequeueNext('w-rollback', 60);
+  repo.transition({ jobUuid: job2Uuid, fromStatus: CanonicalState.PREPARING, toStatus: CanonicalState.RUNNING, actor: 'WORKER' });
+  repo.transition({ jobUuid: job2Uuid, fromStatus: CanonicalState.RUNNING, toStatus: CanonicalState.AWAITING_INPUT, actor: 'WORKER', reason: 'Missing URL' });
+
+  const throwingSolver = new SolverService(db, config, undefined, {
+    async forwardResolveGuidance() {
+      throw new Error('simulated spawn failure');
+    },
+  });
+  const failResolve = await throwingSolver.handleSolverMessage(
+    buildTelegramMessage({
+      messageId: 913,
+      chatId: TEST_IDS.SOLVER_CHAT_ID,
+      userId: TEST_IDS.ADMIN_USER_1,
+      text: `/resolve #JOB-${job2Uuid.slice(0, 8)} some guidance`,
+    }) as any
+  );
+  assert.equal(failResolve.success, false);
+  assert.equal(repo.getByUuid(job2Uuid)?.status, CanonicalState.AWAITING_INPUT);
+});
+
 // ============================================================================
 // 2. CANDIDATE PROFILE & ROLE OVERRIDES (CONF-11, R1-33, MF-A-01)
 // ============================================================================

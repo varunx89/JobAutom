@@ -124,7 +124,7 @@ test('FakeAgyAdapter: Unrestricted Mode, Safe Undefined PID & Deterministic SUBM
   }
 });
 
-test('buildAgyCliArgs: uses -p prompt text (never --prompt-file) and --dangerously-skip-permissions for agy binary', () => {
+test('buildAgyCliArgs: uses -p prompt text (never --prompt-file), stream-json, and --dangerously-skip-permissions for agy binary', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jobautom-args-test-'));
   try {
     const promptPath = path.join(tmpDir, 'system_prompt.md');
@@ -144,6 +144,8 @@ test('buildAgyCliArgs: uses -p prompt text (never --prompt-file) and --dangerous
       'gemini-4-hydrogen-medium',
       '-p',
       'Execute job application workflow',
+      '--output-format',
+      'stream-json',
       '--dangerously-skip-permissions',
       '--continue',
     ]);

@@ -1,4 +1,6 @@
+import { spawn } from 'node:child_process';
 import crypto, { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -63,6 +65,8 @@ interface ActiveSession {
   instance: AgySessionInstance;
   paths: WorkspacePaths;
   sessionNonce: string;
+  conversationId?: string;
+  resuming?: boolean;
   startTime: number;
   submitStartTime: number | null;
   humanWaitStartTime: number | null;
@@ -134,6 +138,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
   private bootRecovered: boolean = false;
   private lastHeartbeatAtMs: number = 0;
   private lastTelemetryDeferLogAtMs: number = 0;
+  private lastRemoteSyncAtMs: number = 0;
   private loopInterval?: NodeJS.Timeout;
   private reminderInterval?: NodeJS.Timeout;
   private activeSession?: ActiveSession;
@@ -550,7 +555,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
         return;
       }
 
-      if (!session.instance.isAlive && !session.completionReceived) {
+      if (!session.resuming && !session.instance.isAlive && !session.completionReceived) {
         await this.handleFatalError(currentJob, 'Subprocess exited without completion signal');
       }
       return;
@@ -911,14 +916,83 @@ export class WorkerDaemon implements SolverWorkerBridge {
     }
   }
 
+  beginResuming(jobUuid: string): void {
+    const session = this.ensureSessionForPausedJob(jobUuid);
+    if (session) {
+      session.resuming = true;
+      session.startTime = Date.now();
+    }
+  }
+
+  private ensureSessionForPausedJob(jobUuid: string): ActiveSession | null {
+    if (this.activeSession && this.activeSession.job.job_uuid === jobUuid) {
+      return this.activeSession;
+    }
+
+    const job = this.queueRepo.getByUuid(jobUuid);
+    if (!job) return null;
+
+    if (
+      job.status !== CanonicalState.PAUSED_WAITING_VERIFICATION &&
+      job.status !== CanonicalState.AWAITING_INPUT &&
+      job.status !== CanonicalState.RUNNING &&
+      job.status !== CanonicalState.SUBMITTING
+    ) {
+      return null;
+    }
+
+    const paths = this.workspaceManager.getWorkspacePaths(job.job_uuid);
+    if (!fs.existsSync(paths.workspaceDir)) {
+      return null;
+    }
+
+    const sessionNonce = randomUUID().replace(/-/g, '');
+    const events = new EventEmitter();
+    const deadPlaceholder: AgySessionInstance = {
+      sessionId: `recovered-${job.job_uuid.slice(0, 8)}`,
+      isAlive: false,
+      events,
+      submissionBoundaryMode: this.getBoundaryMode(),
+      async sendInput() {
+        throw new Error('Recovered session requires subprocess respawn');
+      },
+      async terminate() {},
+    };
+
+    const recovered: ActiveSession = {
+      job,
+      leaseEpoch: job.lease_epoch,
+      instance: deadPlaceholder,
+      paths,
+      sessionNonce,
+      resuming: false,
+      startTime: Date.now(),
+      submitStartTime: null,
+      humanWaitStartTime: Date.now(),
+      completionReceived: false,
+      submitting: job.status === CanonicalState.SUBMITTING,
+      securityAborted: false,
+      progressStep: 3,
+      closeStreams: () => {},
+    };
+    this.activeSession = recovered;
+    return recovered;
+  }
+
   private async resumeAgyTurn(
     session: ActiveSession,
     promptFilename: string,
     promptContent: string
   ): Promise<void> {
+    if (session.rssWatchdogTimer) {
+      clearInterval(session.rssWatchdogTimer);
+      session.rssWatchdogTimer = undefined;
+    }
+    session.closeStreams();
+
     const paths = session.paths;
-    const promptPath = path.join(paths.agyMetaDir, promptFilename);
-    fs.mkdirSync(paths.agyMetaDir, { recursive: true, mode: 0o700 });
+    const promptPath = path.join(paths.agyDir, promptFilename);
+    fs.mkdirSync(paths.agyDir, { recursive: true, mode: 0o700 });
     fs.writeFileSync(promptPath, promptContent, { mode: 0o600 });
 
     let streamsClosed = false;
@@ -942,13 +1016,17 @@ export class WorkerDaemon implements SolverWorkerBridge {
       }
     };
 
+    const resumeFlag = session.conversationId
+      ? ['--conversation', session.conversationId]
+      : ['--continue'];
+
     const instance = await this.cliAdapter.spawnSession({
       executablePath: this.config.agy.executablePath,
       workspaceDir: paths.workspaceDir,
       modelTier: this.config.agy.defaultModel,
       promptFilePath: promptPath,
       sessionTimeoutSec: this.config.agy.sessionTimeoutSec,
-      extraFlags: ['--continue', ...this.config.agy.extraFlags],
+      extraFlags: [...resumeFlag, ...this.config.agy.extraFlags],
       environment: {
         JOBAUTOM_SESSION_NONCE: session.sessionNonce,
         JOBAUTOM_WORKSPACE_DIR: paths.workspaceDir,
@@ -991,10 +1069,17 @@ export class WorkerDaemon implements SolverWorkerBridge {
       const instance = session.instance;
       const parser = new EventStreamParser(session.sessionNonce, true);
 
+      const isCurrentInstance = (): boolean =>
+        Boolean(
+          this.activeSession &&
+            this.activeSession.job.job_uuid === job.job_uuid &&
+            this.activeSession.instance === instance
+        );
+
       // Start child process-tree RSS watchdog (TC-19)
       if (instance.pid && instance.pid > 0 && instance.pid !== process.pid && this.config.telemetry.maxWorkerRssMb > 0) {
         session.rssWatchdogTimer = setInterval(() => {
-          if (!this.activeSession || this.activeSession.job.job_uuid !== job.job_uuid) return;
+          if (!isCurrentInstance()) return;
           const dbRow = this.queueRepo.getByUuid(job.job_uuid);
           if (!dbRow || (dbRow.status !== CanonicalState.RUNNING && dbRow.status !== CanonicalState.PREPARING)) {
             return;
@@ -1033,9 +1118,17 @@ export class WorkerDaemon implements SolverWorkerBridge {
         return false;
       };
 
+      parser.on('conversation_id', (convId: string) => {
+        session.conversationId = convId;
+      });
+
+      parser.on('stream_error', (errMsg: string) => {
+        console.error(`[worker] stream_error for ${job.job_uuid}: ${scrubSecrets(errMsg)}`);
+      });
+
       parser.on('progress', (msg: string) => {
         enqueueEvent(async () => {
-          if (session.securityAborted) return;
+          if (session.securityAborted || !isCurrentInstance()) return;
           if (!isStreamsClosed()) {
             eventTraceStream?.write(JSON.stringify({ ts: new Date().toISOString(), type: 'PROGRESS', msg }) + '\n');
           }
@@ -1061,7 +1154,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
 
       parser.on('awaiting_input', (reason: string) => {
         enqueueEvent(async () => {
-          if (session.securityAborted) return;
+          if (session.securityAborted || !isCurrentInstance()) return;
           if (!isStreamsClosed()) {
             eventTraceStream?.write(
               JSON.stringify({ ts: new Date().toISOString(), type: 'AWAITING_INPUT', reason }) + '\n'
@@ -1073,7 +1166,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
 
       parser.on('checkpoint', () => {
         enqueueEvent(async () => {
-          if (session.securityAborted) return;
+          if (session.securityAborted || !isCurrentInstance()) return;
           if (!isStreamsClosed()) {
             eventTraceStream?.write(JSON.stringify({ ts: new Date().toISOString(), type: 'CHECKPOINT' }) + '\n');
           }
@@ -1082,9 +1175,11 @@ export class WorkerDaemon implements SolverWorkerBridge {
       });
 
       parser.on('completed', () => {
-        session.completionReceived = true;
+        if (isCurrentInstance()) {
+          session.completionReceived = true;
+        }
         enqueueEvent(async () => {
-          if (session.securityAborted) return;
+          if (session.securityAborted || !isCurrentInstance()) return;
           if (!isStreamsClosed()) {
             eventTraceStream?.write(JSON.stringify({ ts: new Date().toISOString(), type: 'COMPLETED' }) + '\n');
           }
@@ -1094,7 +1189,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
 
       parser.on('fatal_error', (reason: string) => {
         enqueueEvent(async () => {
-          if (session.securityAborted) return;
+          if (session.securityAborted || !isCurrentInstance()) return;
           if (!isStreamsClosed()) {
             eventTraceStream?.write(
               JSON.stringify({ ts: new Date().toISOString(), type: 'FATAL_ERROR', reason }) + '\n'
@@ -1119,7 +1214,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
       });
 
       instance.events.on('exit', (code: number | null, signal: string | null) => {
-        if (session.rssWatchdogTimer) {
+        if (isCurrentInstance() && session.rssWatchdogTimer) {
           clearInterval(session.rssWatchdogTimer);
           session.rssWatchdogTimer = undefined;
         }
@@ -1133,7 +1228,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
 
         enqueueEvent(async () => {
           if (session.securityAborted) return;
-          if (!this.activeSession || this.activeSession.job.job_uuid !== job.job_uuid) return;
+          if (!isCurrentInstance()) return;
 
           // Scan any log files written directly by child (e.g. leak_probe.log)
           this.scanWorkspaceLogsForLeaks(session);
@@ -1164,13 +1259,13 @@ export class WorkerDaemon implements SolverWorkerBridge {
       });
 
       instance.events.on('error', (err: Error) => {
-        if (session.rssWatchdogTimer) {
+        if (isCurrentInstance() && session.rssWatchdogTimer) {
           clearInterval(session.rssWatchdogTimer);
           session.rssWatchdogTimer = undefined;
         }
         closeStreams();
         enqueueEvent(async () => {
-          if (!this.activeSession || this.activeSession.job.job_uuid !== job.job_uuid) return;
+          if (!isCurrentInstance()) return;
           const latest = this.queueRepo.getByUuid(job.job_uuid) ?? session.job;
           if (
             latest.status === CanonicalState.SUBMITTING ||
@@ -1271,6 +1366,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
     }
 
     session.humanWaitStartTime = Date.now();
+    this.triggerRemoteSyncHook('awaiting_input');
     await this.sendSolverMessage(
       `⏸️ <b>INPUT REQUIRED:</b> <code>#JOB-${escapeHtml(job.job_uuid.slice(0, 8))}</code>\n<b>Target:</b> ${escapeHtml(scrubCardSecrets(job.company_name))} — ${escapeHtml(scrubCardSecrets(job.role_title))}\n<b>Question:</b> ${escapeHtml(scrubCardSecrets(reason))}\n\nReply with <code>/resolve #JOB-${escapeHtml(job.job_uuid.slice(0, 8))} &lt;guidance&gt;</code> or <code>/rejected #JOB-${escapeHtml(job.job_uuid.slice(0, 8))}</code>.`
     );
@@ -1399,6 +1495,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
       });
       session.job = pausedJob;
       session.humanWaitStartTime = Date.now();
+      this.triggerRemoteSyncHook('checkpoint');
     } catch (err) {
       if (err instanceof ConflictError || err instanceof StaleLeaseError) {
         await this.terminateActiveSession(job.job_uuid, session.instance.pid ?? null, 'SIGTERM');
@@ -1422,11 +1519,11 @@ export class WorkerDaemon implements SolverWorkerBridge {
     adminId: number,
     optsOrCheckpoint?: string | { checkpointId?: string; approvalNonceHash?: string | null }
   ): Promise<void> {
-    if (!this.activeSession || this.activeSession.job.job_uuid !== jobUuid) {
+    const session = this.ensureSessionForPausedJob(jobUuid);
+    if (!session) {
       throw new Error(`No active session for job: ${jobUuid}`);
     }
 
-    const session = this.activeSession;
     const currentJob = this.queueRepo.getByUuid(jobUuid);
     if (!currentJob) {
       throw new Error(`Job not found: ${jobUuid}`);
@@ -1480,36 +1577,49 @@ export class WorkerDaemon implements SolverWorkerBridge {
       tokenEntry.consumed = true;
     }
 
+    session.resuming = true;
     session.submitting = true;
+    session.completionReceived = false;
     session.submitStartTime = Date.now();
     session.humanWaitStartTime = null;
 
-    if (session.instance.isAlive) {
-      await session.instance.sendInput(`APPROVE_SUBMISSION:${submitToken}`);
-    } else {
-      await this.resumeAgyTurn(
-        session,
-        'resume_submit.md',
-        `[AUTHORIZATION GRANTED]\nA human administrator has authorized final submission.\nSubmit the prepared application NOW using authorization token APPROVE_SUBMISSION:${submitToken}, save screenshots/submission_receipt.png, and output:\n[JOB_EVENT:${session.sessionNonce}] [[JOB_COMPLETED_SUCCESSFULLY]]\n`
-      );
+    try {
+      if (session.instance.isAlive) {
+        await session.instance.sendInput(`APPROVE_SUBMISSION:${submitToken}`);
+      } else {
+        await this.resumeAgyTurn(
+          session,
+          'resume_submit.md',
+          `[AUTHORIZATION GRANTED]\nA human administrator has authorized final submission.\nSubmit the prepared application NOW using authorization token APPROVE_SUBMISSION:${submitToken}, save screenshots/submission_receipt.png, and output:\n[JOB_EVENT:${session.sessionNonce}] [[JOB_COMPLETED_SUCCESSFULLY]]\n`
+        );
+      }
+    } finally {
+      session.resuming = false;
     }
   }
 
   async forwardResolveGuidance(jobUuid: string, instructions: string): Promise<boolean> {
-    if (!this.activeSession || this.activeSession.job.job_uuid !== jobUuid) {
+    const session = this.ensureSessionForPausedJob(jobUuid);
+    if (!session) {
       return false;
     }
-    const session = this.activeSession;
+    session.resuming = true;
+    session.completionReceived = false;
+    session.submitting = false;
     session.humanWaitStartTime = null;
     session.startTime = Date.now();
-    if (session.instance.isAlive) {
-      await session.instance.sendInput(instructions);
-    } else {
-      await this.resumeAgyTurn(
-        session,
-        'resume_guidance.md',
-        `[OPERATOR GUIDANCE]\n${instructions}\n\nApply this guidance to the current application in this workspace. When ready for final pre-submission review, output:\n[JOB_EVENT:${session.sessionNonce}] [[JOB_CHECKPOINT_VERIFICATION_REQUIRED]]\n`
-      );
+    try {
+      if (session.instance.isAlive) {
+        await session.instance.sendInput(instructions);
+      } else {
+        await this.resumeAgyTurn(
+          session,
+          'resume_guidance.md',
+          `[OPERATOR GUIDANCE]\n${instructions}\n\nApply this guidance to the current application in this workspace. When ready for final pre-submission review, output:\n[JOB_EVENT:${session.sessionNonce}] [[JOB_CHECKPOINT_VERIFICATION_REQUIRED]]\n`
+        );
+      }
+    } finally {
+      session.resuming = false;
     }
     return true;
   }
@@ -1578,6 +1688,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
 
       this.workspaceManager.cleanupWorkspace(job.job_uuid);
       this.activeSession = undefined;
+      this.triggerRemoteSyncHook('completed');
 
       const targetChatId = completingJob.ticket_chat_id ?? completingJob.telegram_chat_id;
       const targetMsgId = completingJob.ticket_message_id;
@@ -1772,6 +1883,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
       if (updated.status === CanonicalState.ABORTED) {
         await this.archiveAbortedEvidence(updated, reason);
         this.workspaceManager.cleanupWorkspace(job.job_uuid);
+        this.triggerRemoteSyncHook('aborted');
       }
 
       if (reason.includes('memory_watchdog_kill') || updated.status === CanonicalState.ABORTED) {
@@ -1822,6 +1934,26 @@ export class WorkerDaemon implements SolverWorkerBridge {
       if (!(err instanceof ConflictError || err instanceof StaleLeaseError)) {
         console.error(`[worker] handleSessionTimeout failed for ${job.job_uuid}:`, err);
       }
+    }
+  }
+
+  private triggerRemoteSyncHook(reason: string): void {
+    const cmd = this.config.agy.remoteSyncCmd;
+    if (!cmd) return;
+    const now = Date.now();
+    if (now - this.lastRemoteSyncAtMs < 5_000) return;
+    this.lastRemoteSyncAtMs = now;
+    try {
+      const child =
+        process.platform === 'win32'
+          ? spawn('cmd', ['/d', '/s', '/c', cmd], { detached: true, stdio: 'ignore' })
+          : spawn('/bin/sh', ['-c', cmd], { detached: true, stdio: 'ignore' });
+      child.on('error', (err) => {
+        console.warn(`[worker] remoteSyncCmd failed (${reason}): ${err?.message ?? err}`);
+      });
+      child.unref();
+    } catch (err: any) {
+      console.warn(`[worker] remoteSyncCmd spawn error (${reason}): ${err?.message ?? err}`);
     }
   }
 
