@@ -75,7 +75,9 @@ export async function main(): Promise<void> {
     } else {
       const ingName = visibility.ingestion?.username ? `@${visibility.ingestion.username}` : 'ingestion';
       const solName = visibility.solver?.username ? `@${visibility.solver.username}` : 'solver';
-      console.log(`[JobAutom] Telegram bot preflight passed (${ingName}, ${solName}).`);
+      console.log(
+        `[JobAutom] Telegram bot preflight passed (${ingName}, ${solName}; primaryChat=${config.telegram.primaryChatId}, solverChat=${config.telegram.solverChatId}).`
+      );
     }
   } catch (err: any) {
     console.warn(`[JobAutom] WARNING: Bot preflight check failed (non-fatal): ${err?.message ?? err}`);

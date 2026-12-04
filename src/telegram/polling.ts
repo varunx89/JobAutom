@@ -301,6 +301,21 @@ export class TelegramPollingLoop {
           break;
         }
         consecutiveErrors++;
+        if (consecutiveErrors === 1 || consecutiveErrors % 10 === 0) {
+          const token =
+            role === 'ingestion'
+              ? this.config.telegram.ingestionBotToken
+              : this.config.telegram.solverBotToken;
+          console.error(
+            JSON.stringify({
+              event: 'telegram_polling_error',
+              role,
+              consecutiveErrors,
+              error: redactTelegramSecrets(err instanceof Error ? err.message : String(err), token),
+              ts: new Date().toISOString(),
+            })
+          );
+        }
         const delayMs = Math.min(
           this.errorBackoffMs * Math.pow(2, Math.min(consecutiveErrors - 1, 5)),
           this.maxErrorBackoffMs
