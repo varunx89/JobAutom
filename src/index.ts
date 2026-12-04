@@ -27,7 +27,9 @@ export async function main(): Promise<void> {
   let candidateProfile;
   try {
     candidateProfile = loadCandidateProfile(config.paths.configDir);
-    console.log(`[JobAutom] Candidate profile loaded: ${candidateProfile.full_name} (${candidateProfile.contact.email})`);
+    console.log(
+      `[JobAutom] Candidate profile loaded: ${candidateProfile.factual_identity.full_legal_name} (${candidateProfile.contact.email})`
+    );
   } catch (err: any) {
     console.error(`[JobAutom] FATAL: Cannot load candidate profile — ${err?.message ?? err}`);
     console.error(`[JobAutom] Ensure CANDIDATE_PROFILE_PATH or ${config.paths.configDir}/candidate_profile.json is configured and valid.`);
@@ -66,11 +68,12 @@ export async function main(): Promise<void> {
   // Preflight: verify bot visibility (non-fatal warnings only)
   try {
     const visibility = await pollingLoop.verifyBotVisibility();
-    if (!visibility.ingestionOk) {
-      console.warn(`[JobAutom] WARNING: Ingestion bot preflight failed — ${visibility.warnings.join('; ')}`);
-    }
-    if (!visibility.solverOk) {
-      console.warn(`[JobAutom] WARNING: Solver bot preflight failed — ${visibility.warnings.join('; ')}`);
+    if (!visibility.ok) {
+      console.warn(`[JobAutom] WARNING: Bot preflight warning(s) — ${visibility.warnings.join('; ')}`);
+    } else {
+      const ingName = visibility.ingestion?.username ? `@${visibility.ingestion.username}` : 'ingestion';
+      const solName = visibility.solver?.username ? `@${visibility.solver.username}` : 'solver';
+      console.log(`[JobAutom] Telegram bot preflight passed (${ingName}, ${solName}).`);
     }
   } catch (err: any) {
     console.warn(`[JobAutom] WARNING: Bot preflight check failed (non-fatal): ${err?.message ?? err}`);
