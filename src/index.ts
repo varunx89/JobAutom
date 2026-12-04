@@ -3,6 +3,8 @@
  * Deployment-neutral bootstrap: validates config + profile, recovers stale leases,
  * starts Telegram polling loops, then worker daemon. Handles graceful shutdown.
  */
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { loadConfig, ensureDirectoriesExist } from './config/env.ts';
 import { getDatabaseConnection } from './db/connection.ts';
 import { runMigrations } from './db/migrations.ts';
@@ -28,7 +30,7 @@ export async function main(): Promise<void> {
   try {
     candidateProfile = loadCandidateProfile(config.paths.configDir);
     console.log(
-      `[JobAutom] Candidate profile loaded: ${candidateProfile.factual_identity.full_legal_name} (${candidateProfile.contact.email})`
+      `[JobAutom] Candidate profile loaded: ${candidateProfile.factual_identity.full_legal_name} (${candidateProfile.contact.primary_email})`
     );
   } catch (err: any) {
     console.error(`[JobAutom] FATAL: Cannot load candidate profile — ${err?.message ?? err}`);
@@ -110,7 +112,11 @@ export async function main(): Promise<void> {
   console.log(`[JobAutom] System running. Send SIGINT or SIGTERM to initiate graceful shutdown.`);
 }
 
-if (process.argv[1] && (process.argv[1].endsWith('src/index.ts') || process.argv[1].endsWith('src/index.js'))) {
+const thisFile = path.resolve(fileURLToPath(import.meta.url));
+const invokedArgv = process.argv[1] ? path.resolve(process.argv[1]) : '';
+const pm2ExecPath = process.env.pm_exec_path ? path.resolve(process.env.pm_exec_path) : '';
+
+if (invokedArgv === thisFile || pm2ExecPath === thisFile) {
   main().catch((err) => {
     console.error('[JobAutom] Fatal error in main:', err);
     process.exit(1);

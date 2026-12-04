@@ -52,9 +52,10 @@ export async function startWorkerEntrypoint(pollIntervalMs: number = 2000): Prom
   return daemon;
 }
 
-const isMainModule =
-  Boolean(process.argv[1]) &&
-  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const thisFile = path.resolve(fileURLToPath(import.meta.url));
+const invokedArgv = process.argv[1] ? path.resolve(process.argv[1]) : '';
+const pm2ExecPath = process.env.pm_exec_path ? path.resolve(process.env.pm_exec_path) : '';
+const isMainModule = invokedArgv === thisFile || pm2ExecPath === thisFile;
 
 if (isMainModule) {
   startWorkerEntrypoint().catch((err) => {
