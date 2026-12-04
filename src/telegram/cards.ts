@@ -85,16 +85,19 @@ export function formatTicketCard(
   role: string,
   channel: string,
   queuePosition: number,
-  estimatedWaitMinutes: number = 8.5
+  estimatedWaitMinutes: number = 8.5,
+  shortCode?: string | null
 ): string {
   const shortUuid = escapeHtml(jobUuid.slice(0, 8));
+  const codeBadge = shortCode ? `<b>#${escapeHtml(shortCode)}</b> ` : '';
+  const cancelRef = shortCode ? escapeHtml(shortCode) : `#JOB-${shortUuid}`;
   const safeCompany = escapeHtml(scrubCardSecrets(company));
   const safeRole = escapeHtml(scrubCardSecrets(role));
   const safeChannel = escapeHtml(channel);
   return [
-    `<b>🎫 APPLICATION ENQUEUED</b>`,
+    `<b>🎫 APPLICATION ENQUEUED ${codeBadge}</b>`,
     `--------------------------------------------------`,
-    `<b>Ticket ID:</b> <code>#JOB-${shortUuid}</code>`,
+    `<b>ID:</b> ${shortCode ? `<code>#${escapeHtml(shortCode)}</code> (` : ''}<code>#JOB-${shortUuid}</code>${shortCode ? ')' : ''}`,
     `<b>Target:</b> ${safeCompany} — ${safeRole}`,
     `<b>Channel:</b> <code>${safeChannel}</code>`,
     ``,
@@ -102,7 +105,7 @@ export function formatTicketCard(
     `• <b>Position in queue:</b> #${queuePosition}`,
     `• <b>Estimated wait:</b> ~${estimatedWaitMinutes} minutes`,
     ``,
-    `💡 <i>Tip: You can cancel anytime before execution starts by replying <code>/cancel #JOB-${shortUuid}</code>.</i>`,
+    `💡 <i>Cancel anytime before start: <code>/cancel ${cancelRef}</code>.</i>`,
     `--------------------------------------------------`,
   ].join('\n');
 }
@@ -114,7 +117,8 @@ export function formatProgressCard(
   stepNumber: number,
   totalSteps: number,
   currentStatus: string,
-  progressPercent: number
+  progressPercent: number,
+  shortCode?: string | null
 ): string {
   const shortUuid = escapeHtml(jobUuid.slice(0, 8));
   const clampedPercent = Math.max(0, Math.min(100, Math.round(progressPercent)));
@@ -125,9 +129,10 @@ export function formatProgressCard(
   const safeCompany = escapeHtml(scrubCardSecrets(company));
   const safeRole = escapeHtml(scrubCardSecrets(role));
   const safeStatus = escapeHtml(scrubCardSecrets(currentStatus));
+  const idLabel = shortCode ? `<code>#${escapeHtml(shortCode)}</code> (<code>#JOB-${shortUuid}</code>)` : `<code>#JOB-${shortUuid}</code>`;
 
   return [
-    `<b>⚙️ APPLICATION IN PROGRESS:</b> <code>#JOB-${shortUuid}</code>`,
+    `<b>⚙️ APPLICATION IN PROGRESS:</b> ${idLabel}`,
     `--------------------------------------------------`,
     `<b>Company:</b> ${safeCompany} | <b>Role:</b> ${safeRole}`,
     ``,
@@ -145,6 +150,55 @@ export function formatProgressCard(
   ].join('\n');
 }
 
+export function formatAwaitingInputCard(
+  jobUuid: string,
+  company: string,
+  role: string,
+  question: string,
+  shortCode?: string | null
+): { text: string; keyboard: InlineKeyboardMarkup } {
+  const shortUuid = jobUuid.slice(0, 8);
+  const safeShort = escapeHtml(shortUuid);
+  const safeCode = shortCode ? escapeHtml(shortCode) : '';
+  const idBadge = safeCode ? `<code>#${safeCode}</code> (<code>#JOB-${safeShort}</code>)` : `<code>#JOB-${safeShort}</code>`;
+  const quickRef = safeCode || `#JOB-${safeShort}`;
+
+  const text = [
+    `⏸️ <b>INPUT REQUIRED:</b> ${idBadge}`,
+    `<b>Target:</b> ${escapeHtml(scrubCardSecrets(company))} — ${escapeHtml(scrubCardSecrets(role))}`,
+    `<b>Question:</b> ${escapeHtml(truncateText(scrubCardSecrets(question), 600))}`,
+    ``,
+    `💡 <i><b>Reply directly to this message</b> with your answers (no command needed!), or send <code>/resolve ${quickRef} &lt;text&gt;</code>.</i>`,
+  ].join('\n');
+
+  const keyboard: InlineKeyboardMarkup = {
+    inline_keyboard: [
+      [
+        {
+          text: '⏭️ Skip Optional & Stage',
+          callback_data: clampCallbackData(`skip_opt:${shortUuid}`),
+        },
+        {
+          text: '✏️ Reply Guidance',
+          callback_data: clampCallbackData(`resolve:${shortUuid}`),
+        },
+      ],
+      [
+        {
+          text: '🔍 Inspect',
+          callback_data: clampCallbackData(`inspect:${shortUuid}`),
+        },
+        {
+          text: '❌ Reject / Abort',
+          callback_data: clampCallbackData(`reject_wait:${shortUuid}`),
+        },
+      ],
+    ],
+  };
+
+  return { text, keyboard };
+}
+
 export function formatSolverCard(
   jobUuid: string,
   company: string,
@@ -152,10 +206,14 @@ export function formatSolverCard(
   channel: string,
   applyUrl: string | undefined,
   fieldSummary: Record<string, unknown>,
-  checkpointId?: string
+  checkpointId?: string,
+  shortCode?: string | null
 ): { text: string; keyboard: InlineKeyboardMarkup } {
   const shortUuid = jobUuid.slice(0, 8);
   const safeShort = escapeHtml(shortUuid);
+  const safeCode = shortCode ? escapeHtml(shortCode) : '';
+  const idBadge = safeCode ? `<code>#${safeCode}</code> (<code>#JOB-${safeShort}</code>)` : `<code>#JOB-${safeShort}</code>`;
+  const quickRef = safeCode || `#JOB-${safeShort}`;
   const rawScrubbedCompany = scrubCardSecrets(company);
   const rawScrubbedRole = scrubCardSecrets(role);
   const safeCompany = escapeHtml(truncateText(rawScrubbedCompany, 80));
@@ -178,7 +236,7 @@ export function formatSolverCard(
     const fieldsBlock = fieldsLines.length > 0 ? fieldsLines.join('\n') : '• <i>No custom fields extracted</i>';
 
     return [
-      `📸 <b>PRE-SUBMISSION VERIFICATION:</b> <code>#JOB-${safeShort}</code>`,
+      `📸 <b>PRE-SUBMISSION VERIFICATION:</b> ${idBadge}`,
       `🏢 <b>Target:</b> ${safeCompany} — ${safeRole}`,
       safeUrl ? `🔗 <b>Link:</b> ${safeUrl}` : '',
       `📁 <b>Channel:</b> <code>${safeChannel}</code>`,
@@ -187,8 +245,8 @@ export function formatSolverCard(
       `📋 <b>AUDITED FORM VALUES:</b>`,
       fieldsBlock,
       ``,
-      `⚠️ <b>IRREVERSIBLE ACTION:</b> Review full-page screenshot carefully.`,
-      `👉 <code>/done #JOB-${safeShort}</code> | <code>/rejected #JOB-${safeShort}</code> | <code>/resolve #JOB-${safeShort} [notes]</code>`,
+      `⚠️ <b>IRREVERSIBLE ACTION:</b> Review screenshot carefully.`,
+      `👉 <code>/done ${quickRef}</code> | <code>/rejected ${quickRef}</code> | <i>or reply with edits</i>`,
     ]
       .filter((line) => line !== undefined && line !== null)
       .filter((line, idx, arr) => !(line === '' && (idx === 0 || arr[idx - 1] === '')))
@@ -282,13 +340,15 @@ export function formatCompletionCard(
   company: string,
   role: string,
   archiveFilename: string,
-  archiveSha256: string
+  archiveSha256: string,
+  shortCode?: string | null
 ): string {
   const shortUuid = escapeHtml(jobUuid.slice(0, 8));
+  const idLabel = shortCode ? `<code>#${escapeHtml(shortCode)}</code> (<code>#JOB-${shortUuid}</code>)` : `<code>#JOB-${shortUuid}</code>`;
   return [
     `🎉 <b>APPLICATION SUBMITTED SUCCESSFULLY!</b>`,
     `--------------------------------------------------`,
-    `<b>Ticket ID:</b> <code>#JOB-${shortUuid}</code>`,
+    `<b>Ticket ID:</b> ${idLabel}`,
     `<b>Company:</b> ${escapeHtml(scrubCardSecrets(company))} | <b>Role:</b> ${escapeHtml(scrubCardSecrets(role))}`,
     `<b>Submitted At:</b> ${escapeHtml(new Date().toISOString())}`,
     ``,

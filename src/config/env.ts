@@ -286,6 +286,10 @@ export function loadConfig(overrides: DeepPartial<AppConfig> = {}): AppConfig {
       process.env.MAX_WORKER_RSS_MB !== undefined
         ? parseIntSafe(process.env.MAX_WORKER_RSS_MB, 1024)
         : (fileCfg.telemetry?.maxWorkerRssMb ?? 1024),
+    rssWatchdogGraceSec:
+      process.env.RSS_WATCHDOG_GRACE_SEC !== undefined
+        ? parseIntSafe(process.env.RSS_WATCHDOG_GRACE_SEC, 10)
+        : ((fileCfg.telemetry as any)?.rssWatchdogGraceSec ?? 10),
     maxSocTempCelsius:
       process.env.MAX_SOC_TEMP_CELSIUS !== undefined
         ? parseIntSafe(process.env.MAX_SOC_TEMP_CELSIUS, 75)

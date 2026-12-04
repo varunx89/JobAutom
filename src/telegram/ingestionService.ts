@@ -450,17 +450,18 @@ export class IngestionService {
 
     let targetJob = null;
     if (arg) {
+      const isTwoDigit = /^#?\d{1,2}$/.test(arg);
       const shortId = arg.replace(/^#?JOB-/i, '').trim();
-      if (!/^[0-9a-f-]{4,}$/i.test(shortId)) {
+      if (!isTwoDigit && !/^[0-9a-f-]{4,}$/i.test(shortId)) {
         await this.sendMessageWithReplyFallback(
           chatId,
-          '⚠️ <b>Invalid Ticket ID:</b> Usage: <code>/cancel #JOB-&lt;id&gt;</code>',
+          '⚠️ <b>Invalid Ticket ID:</b> Usage: <code>/cancel 01</code> or <code>/cancel #JOB-&lt;id&gt;</code>',
           msg.message_id
         );
         return { handled: true, status: 'ERROR', errorMessage: 'Invalid ticket ID' };
       }
       try {
-        targetJob = this.queueRepo.getByShortUuid(shortId);
+        targetJob = this.queueRepo.getByShortUuid(isTwoDigit ? arg : shortId);
       } catch (err: any) {
         await this.sendMessageWithReplyFallback(
           chatId,
@@ -471,6 +472,11 @@ export class IngestionService {
       }
     } else if (replyText.includes('#JOB-')) {
       const m = replyText.match(/#JOB-([a-f0-9-]{4,36})/i);
+      if (m) {
+        targetJob = this.queueRepo.getByShortUuid(m[1]);
+      }
+    } else if (/#\d{2}\b/.test(replyText)) {
+      const m = replyText.match(/#(\d{2})\b/);
       if (m) {
         targetJob = this.queueRepo.getByShortUuid(m[1]);
       }
@@ -959,7 +965,8 @@ export class IngestionService {
       canonicalPayload.role_title,
       canonicalPayload.channel_type,
       pos,
-      estimatedWait
+      estimatedWait,
+      enqueueRes.job?.short_code
     );
 
     const ticketMsg = await this.sendMessageWithReplyFallback(chatId, cardText, triggerMessageId);

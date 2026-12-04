@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import {
   parseLinuxMemAvailableMb,
+  parseLinuxMemAndSwapMb,
   ResourceTelemetryProvider,
 } from '../../src/adapters/telemetry/resourceTelemetry.ts';
 
@@ -19,6 +20,11 @@ test('parseLinuxMemAvailableMb: parses MemAvailable even when MemFree is near ze
 
   const parsed = parseLinuxMemAvailableMb(sampleMeminfo);
   assert.equal(parsed, 577);
+
+  const memAndSwap = parseLinuxMemAndSwapMb(sampleMeminfo);
+  assert.equal(memAndSwap.memAvailableMb, 577);
+  assert.equal(memAndSwap.swapTotalMb, 2048);
+  assert.equal(memAndSwap.swapFreeMb, 1536);
 });
 
 test('parseLinuxMemAvailableMb: returns null when MemAvailable is missing or malformed', () => {

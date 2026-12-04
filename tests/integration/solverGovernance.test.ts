@@ -676,3 +676,137 @@ test('Solver Governance Regression: colon-containing checkpointId round-trip, CA
     (solver2 as any).queueRepo.resolveUncertainOutcome = origFn;
   }
 });
+
+test('SolverGovernance: 2-digit #01 UX, zero-command plain-text reply to INPUT REQUIRED card, skip_opt, /list, /reset_ids & /remember', async () => {
+  const db = new DatabaseSync(':memory:');
+  runMigrations(db);
+
+  const sent: Array<{ chatId: number; text: string; replyMarkup?: any }> = [];
+  const cbAnswers: string[] = [];
+  const mockTransport = {
+    async sendMessage(chatId: number, text: string, _replyTo?: number, replyMarkup?: any) {
+      sent.push({ chatId, text, replyMarkup });
+      return { message_id: 7000 + sent.length, chat: { id: chatId, type: 'group' }, date: Math.floor(Date.now() / 1000), text };
+    },
+    async editMessageText() {
+      return true;
+    },
+    async sendPhoto(chatId: number, _photo: Buffer, caption: string, _replyTo?: number, replyMarkup?: any) {
+      sent.push({ chatId, text: caption, replyMarkup });
+      return { message_id: 7500 + sent.length, chat: { id: chatId, type: 'group' }, date: Math.floor(Date.now() / 1000), caption };
+    },
+    async downloadFile() {
+      return Buffer.from('');
+    },
+    async answerCallbackQuery(_id: string, text?: string) {
+      if (text) cbAnswers.push(String(text));
+      return true;
+    },
+  };
+  const botClient = new TelegramBotClient('mock_token', mockTransport as any);
+
+  const tmpCfgDir = fs.mkdtempSync('/tmp/jobautom-solver-ux-');
+  try {
+    const config = loadConfig({
+      paths: { configDir: tmpCfgDir },
+      telegram: {
+        solverChatId: -1002,
+        adminUserIds: [777],
+        masterAdminUserIds: [777],
+      },
+    });
+    const repo = new QueueRepository(db);
+    const receivedGuidance: string[] = [];
+    const solver = new SolverService(db, config, botClient, {
+      async forwardResolveGuidance(_jobUuid, instructions) {
+        receivedGuidance.push(instructions);
+        return true;
+      },
+    });
+
+    const jobUuid = '99aa00bb-1111-4222-8333-444455556666';
+    repo.enqueue({
+      jobUuid,
+      telegramChatId: -1001,
+      telegramMessageId: 101,
+      telegramUserId: 777,
+      dedupHash: 'ux-short-code-hash',
+      companyName: 'UxTestCo',
+      roleTitle: 'Backend Eng',
+      channelType: 'GOOGLE_FORM',
+      canonicalPayloadJson: '{}',
+    });
+    repo.dequeueNext('w-ux', 300);
+    repo.transition(jobUuid, CanonicalState.RUNNING, 'WORKER');
+    repo.transition(jobUuid, CanonicalState.AWAITING_INPUT, 'WORKER', null, 'Need Drive link');
+
+    // Non-reply plain chatter must STILL be ignored
+    const chatterRes = await solver.handleSolverMessage({
+      message_id: 9001,
+      chat: { id: -1002, type: 'group' },
+      from: { id: 777, is_bot: false, first_name: 'Admin' },
+      date: Math.floor(Date.now() / 1000),
+      text: 'hey just checking status',
+    });
+    assert.equal(chatterRes.handled, false);
+
+    // Direct plain-text reply to bot card referencing #01 resolves WITHOUT /resolve prefix!
+    const directReplyRes = await solver.handleSolverMessage({
+      message_id: 9002,
+      chat: { id: -1002, type: 'group' },
+      from: { id: 777, is_bot: false, first_name: 'Admin' },
+      date: Math.floor(Date.now() / 1000),
+      text: 'Graduated 2026, Drive link https://drive.google.com/file/d/xyz/view',
+      reply_to_message: {
+        message_id: 7001,
+        chat: { id: -1002, type: 'group' },
+        date: Math.floor(Date.now() / 1000),
+        text: '⏸️ INPUT REQUIRED: #01 (#JOB-99aa00bb)\nQuestion: Need Drive link',
+      },
+    });
+    assert.equal(directReplyRes.success, true);
+    assert.equal(directReplyRes.jobUuid, jobUuid);
+    assert.match(receivedGuidance[0], /Graduated 2026/);
+    assert.ok(sent.some((m) => m.replyMarkup?.inline_keyboard?.[0]?.[0]?.callback_data === 'save_ans:99aa00bb'));
+
+    // Tap Save Answers button -> saves into learned_answers.json cleanly
+    const saveCbRes = await solver.handleCallbackQuery({
+      id: 'cb-save-1',
+      from: { id: 777, is_bot: false, first_name: 'Admin' },
+      data: 'save_ans:99aa00bb',
+      message: { message_id: 7002, chat: { id: -1002, type: 'group' }, date: Math.floor(Date.now() / 1000) },
+    });
+    assert.equal(saveCbRes.success, true);
+    assert.ok(cbAnswers.some((a) => /Saved/i.test(a)));
+
+    // Utility commands: /list, /learned, /remember, /forget, /status, /reset_ids
+    assert.equal((await solver.handleSolverMessage({ message_id: 9003, chat: { id: -1002, type: 'group' }, from: { id: 777, is_bot: false, first_name: 'Admin' }, date: 1, text: '/list' })).success, true);
+    assert.equal((await solver.handleSolverMessage({ message_id: 9004, chat: { id: -1002, type: 'group' }, from: { id: 777, is_bot: false, first_name: 'Admin' }, date: 1, text: '/learned' })).success, true);
+    assert.equal((await solver.handleSolverMessage({ message_id: 9005, chat: { id: -1002, type: 'group' }, from: { id: 777, is_bot: false, first_name: 'Admin' }, date: 1, text: '/status' })).success, true);
+    assert.equal((await solver.handleSolverMessage({ message_id: 9006, chat: { id: -1002, type: 'group' }, from: { id: 777, is_bot: false, first_name: 'Admin' }, date: 1, text: '/reset_ids' })).success, true);
+
+    // /inspect 01 using 2-digit ID
+    const inspect01 = await solver.handleSolverMessage({
+      message_id: 9007,
+      chat: { id: -1002, type: 'group' },
+      from: { id: 777, is_bot: false, first_name: 'Admin' },
+      date: 1,
+      text: '/inspect 01',
+    });
+    assert.equal(inspect01.success, true);
+    assert.equal(inspect01.jobUuid, jobUuid);
+
+    // skip_opt callback works on AWAITING_INPUT job
+    repo.transition(jobUuid, CanonicalState.AWAITING_INPUT, 'WORKER', null, 'Optional Q');
+    const skipRes = await solver.handleCallbackQuery({
+      id: 'cb-skip-1',
+      from: { id: 777, is_bot: false, first_name: 'Admin' },
+      data: 'skip_opt:99aa00bb',
+      message: { message_id: 7003, chat: { id: -1002, type: 'group' }, date: 1 },
+    });
+    assert.equal(skipRes.success, true);
+    assert.match(receivedGuidance[1], /Skip any unanswered optional fields/i);
+  } finally {
+    fs.rmSync(tmpCfgDir, { recursive: true, force: true });
+  }
+});

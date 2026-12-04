@@ -147,7 +147,7 @@ try {
     );
     for (const r of migResults) {
       assert.equal(r.code, 0, `Concurrent migration failed: ${r.stderr}`);
-      assert.deepEqual(r.parsed, { ok: true, version: 2 });
+      assert.deepEqual(r.parsed, { ok: true, version: 3 });
     }
 
     // 2. Concurrent dequeueNext across 4 processes (Concurrency=1 invariant)

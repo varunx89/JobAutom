@@ -925,6 +925,113 @@ test('[Tier 1][Simulated] T1-E2E-03b Single-turn -p exit -> /resolve resume (--c
   assert.equal(repo.getByUuid(job2Uuid)?.status, CanonicalState.AWAITING_INPUT);
 });
 
+test('[Tier 1][Simulated] T1-E2E-03c Checkpoint finalizing guard prevents step() from killing job when subprocess exits during sendPhoto upload', async (t) => {
+  const { env, telegram } = await setupTier1Env(t, { withTelegram: true });
+  env.writeConfig({
+    telegramApiBaseUrl: telegram!.baseUrl,
+    agyExecutablePath: getAgyFixtureBinPath(),
+    agyLaunchAdapter: 'subprocess',
+  });
+  env.writeCandidateProfile();
+
+  const db = env.trackDatabase(getDatabaseConnection(env.databasePath));
+  runMigrations(db);
+  const repo = new QueueRepository(db);
+
+  const config = loadConfig({
+    paths: {
+      jobautomRoot: env.rootDir,
+      dataDir: env.dataDir,
+      workspaceRoot: env.workspaceRoot,
+      archiveDir: env.archiveDir,
+      resumesDir: env.resumesDir,
+      configDir: env.configDir,
+      databasePath: env.databasePath,
+    },
+    telegram: {
+      apiBaseUrl: telegram!.baseUrl,
+      ingestionBotToken: TEST_IDS.INGESTION_TOKEN,
+      solverBotToken: TEST_IDS.SOLVER_TOKEN,
+      primaryChatId: TEST_IDS.PRIMARY_CHAT_ID,
+      solverChatId: TEST_IDS.SOLVER_CHAT_ID,
+      adminUserIds: [TEST_IDS.ADMIN_USER_1],
+      masterAdminUserIds: [TEST_IDS.MASTER_ADMIN_USER],
+    } as any,
+    agy: {
+      executablePath: getAgyFixtureBinPath(),
+      launchAdapter: 'subprocess',
+      defaultModel: 'inherit',
+      sessionTimeoutSec: 30,
+      submitTimeoutSec: 30,
+      strictSubmissionBoundary: true,
+      extraFlags: [],
+    } as any,
+    telemetry: {
+      provider: 'os_module',
+      minFreeRamMb: 64,
+      maxWorkerRssMb: 1024,
+      rssWatchdogGraceSec: 10,
+      maxSocTempCelsius: 75,
+      sensorsSupported: false,
+    },
+  });
+
+  const jobUuid = crypto.randomUUID();
+  const payload = {
+    job_uuid: jobUuid,
+    company_name: 'CheckpointSlowUploadCo',
+    role_title: 'Platform Eng',
+    channel_type: 'GOOGLE_FORM',
+    application_target: { web_url: 'https://docs.google.com/forms/d/e/1FAIpQLSfSlowPhoto/viewform' },
+    provenance: { telegram_chat_id: TEST_IDS.PRIMARY_CHAT_ID, telegram_message_id: 390, captured_at: new Date().toISOString() },
+  };
+  repo.enqueue({
+    jobUuid,
+    telegramChatId: TEST_IDS.PRIMARY_CHAT_ID,
+    telegramMessageId: 391,
+    telegramUserId: TEST_IDS.ADMIN_USER_1,
+    dedupHash: 'dedup_slow_photo_' + jobUuid,
+    companyName: payload.company_name,
+    roleTitle: payload.role_title,
+    applicationUrl: payload.application_target.web_url,
+    channelType: payload.channel_type,
+    canonicalPayloadJson: JSON.stringify(payload),
+    rawJobPostText: JD_CORPUS.GOOGLE_FORM,
+  });
+
+  const wsDir = path.join(env.workspaceRoot, jobUuid);
+  // Scenario emits checkpoint via stream-json and exits IMMEDIATELY (0ms) — while sendPhoto is delayed 250ms
+  writeAgyScenarioConfig(wsDir, { scenario: 'SINGLE_TURN_EXIT_AWAITING_INPUT_THEN_RESOLVE' });
+
+  const worker = new WorkerDaemon(db, config);
+  t.after(async () => { await worker.stop(); });
+  const solverClient = (worker as any).solverBotClient;
+  const origSendPhoto = solverClient.sendPhoto.bind(solverClient);
+  solverClient.sendPhoto = async (...args: any[]) => {
+    await new Promise((r) => setTimeout(r, 250));
+    return origSendPhoto(...args);
+  };
+  const solver = new SolverService(db, config, undefined, worker);
+  solver.setWorkerDaemon(worker);
+
+  worker.start(25);
+  await waitFor(() => repo.getByUuid(jobUuid)?.status === CanonicalState.AWAITING_INPUT, 5000, 25, 'awaiting input');
+  await solver.handleSolverMessage(
+    buildTelegramMessage({
+      messageId: 991,
+      chatId: TEST_IDS.SOLVER_CHAT_ID,
+      userId: TEST_IDS.ADMIN_USER_1,
+      text: `/resolve 01 Use Drive link`,
+    }) as any
+  );
+  await waitFor(
+    () => repo.getByUuid(jobUuid)?.status === CanonicalState.PAUSED_WAITING_VERIFICATION,
+    6000,
+    25,
+    'must survive slow sendPhoto upload after agy exits cleanly'
+  );
+});
+
 // ============================================================================
 // 2. CANDIDATE PROFILE & ROLE OVERRIDES (CONF-11, R1-33, MF-A-01)
 // ============================================================================

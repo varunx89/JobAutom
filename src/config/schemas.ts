@@ -81,6 +81,8 @@ export interface CandidateMasterProfile {
     linkedin?: string;
     github?: string;
     portfolio?: string;
+    leetcode?: string;
+    resume_drive_url?: string;
   };
   factual_education: Array<{
     institution: string;
@@ -109,6 +111,11 @@ export interface CandidateMasterProfile {
     willing_to_relocate?: boolean;
     expected_compensation_min_inr?: number;
     work_authorization?: string;
+    current_year_or_graduation_status?: string;
+    dsa_preparation_rating?: string;
+    leetcode_problems_solved?: string;
+    default_prior_referral_answer?: string;
+    common_answers?: Record<string, string>;
   };
   default_resume?: string;
   role_overrides?: Record<string, RoleOverrideSpec>;

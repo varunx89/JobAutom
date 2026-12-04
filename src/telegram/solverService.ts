@@ -5,7 +5,9 @@ import type { AppConfig } from '../config/types.ts';
 import { recordAuditEvent } from '../db/auditRepo.ts';
 import { ConflictError, QueueRepository, type QueueJobRecord } from '../db/queueRepo.ts';
 import { computeProfileFingerprint, loadCandidateProfile } from '../domain/candidate.ts';
+import { addLearnedAnswer, loadLearnedAnswers, removeLearnedAnswer } from '../domain/learnedAnswers.ts';
 import { CanonicalState } from '../domain/states.ts';
+import { ResourceTelemetryProvider } from '../adapters/telemetry/resourceTelemetry.ts';
 import { ZipPackager } from '../archiver/zipPackager.ts';
 import { WorkspaceManager } from '../worker/workspaceManager.ts';
 import { isReplyTargetNotFoundError, TelegramBotClient } from './client.ts';
@@ -45,6 +47,10 @@ export interface SolverCommandResult {
 
 const CONTRADICTORY_COMMAND_RE =
   /(?:^|\s)\/(?:done|rejected|confirm_submitted|confirm_not_submitted|force_unlock|cancel)\b/i;
+
+function truncateLearned(text: string, maxLen: number = 140): string {
+  return text.length <= maxLen ? text : `${text.slice(0, maxLen - 1)}…`;
+}
 
 function safeKillPid(pid: number | null | undefined): void {
   if (!pid || !Number.isInteger(pid) || pid <= 0 || pid === process.pid) return;
@@ -177,26 +183,44 @@ export class SolverService {
     );
   }
 
+  private formatJobTag(job: QueueJobRecord): string {
+    const shortUuid = escapeHtml(job.job_uuid.slice(0, 8));
+    if (job.short_code) {
+      return `<code>#${escapeHtml(job.short_code)}</code> (<code>#JOB-${shortUuid}</code>)`;
+    }
+    return `<code>#JOB-${shortUuid}</code>`;
+  }
+
   private resolveTargetJob(
     explicitArg?: string,
     replyText?: string
   ): { job: QueueJobRecord | null; error?: string } {
-    if (explicitArg && (/^#?JOB-/i.test(explicitArg) || /^[0-9a-f]{8}(?:-[0-9a-f-]{4,})?$/i.test(explicitArg))) {
-      const shortId = explicitArg.replace(/^#?JOB-/i, '').trim();
-      if (!shortId || !/^[0-9a-f-]{4,}$/i.test(shortId)) {
-        return { job: null, error: 'Invalid ticket ID format. Expected #JOB-<hex-prefix>.' };
-      }
-      try {
-        const found = this.queueRepo.getByShortUuid(shortId);
+    if (explicitArg) {
+      const isTwoDigit = /^#?\d{1,2}$/.test(explicitArg.trim());
+      if (isTwoDigit) {
+        const found = this.queueRepo.getByShortUuid(explicitArg.trim());
         if (!found) {
-          return { job: null, error: `No job found matching #JOB-${shortId}.` };
+          return { job: null, error: `No job found matching #${explicitArg.replace(/^#/, '').padStart(2, '0')}.` };
         }
         return { job: found };
-      } catch (err: any) {
-        if (err instanceof ConflictError) {
-          return { job: null, error: err.message };
+      }
+      if (/^#?JOB-/i.test(explicitArg) || /^[0-9a-f]{8}(?:-[0-9a-f-]{4,})?$/i.test(explicitArg)) {
+        const shortId = explicitArg.replace(/^#?JOB-/i, '').trim();
+        if (!shortId || !/^[0-9a-f-]{4,}$/i.test(shortId)) {
+          return { job: null, error: 'Invalid ticket ID format. Expected #01 or #JOB-<hex-prefix>.' };
         }
-        return { job: null, error: err?.message || 'Failed to resolve ticket ID' };
+        try {
+          const found = this.queueRepo.getByShortUuid(shortId);
+          if (!found) {
+            return { job: null, error: `No job found matching #JOB-${shortId}.` };
+          }
+          return { job: found };
+        } catch (err: any) {
+          if (err instanceof ConflictError) {
+            return { job: null, error: err.message };
+          }
+          return { job: null, error: err?.message || 'Failed to resolve ticket ID' };
+        }
       }
     }
 
@@ -213,6 +237,11 @@ export class SolverService {
         } catch (err: any) {
           return { job: null, error: err?.message || 'Ambiguous ticket ID in reply' };
         }
+      }
+      const codeMatch = replyText.match(/#(\d{2})\b/);
+      if (codeMatch) {
+        const found = this.queueRepo.getByShortUuid(codeMatch[1]);
+        if (found) return { job: found };
       }
     }
 
@@ -340,13 +369,67 @@ export class SolverService {
     }
 
     if (action === 'resolve') {
-      await answer('Reply with /resolve instructions');
-      await this.sendMessageWithReplyFallback(
-        chatId,
-        `✏️ Reply with <code>/resolve #JOB-${escapeHtml(targetJob.job_uuid.slice(0, 8))} &lt;instructions&gt;</code> to adjust fields.`,
-        msgId
-      );
+      const refHint = targetJob.short_code
+        ? `#${escapeHtml(targetJob.short_code)}`
+        : `#JOB-${escapeHtml(targetJob.job_uuid.slice(0, 8))}`;
+      await answer('Reply with your guidance');
+      await this.botClient
+        .sendMessage(
+          chatId,
+          `✏️ <b>Reply directly to this message</b> with instructions for ${this.formatJobTag(targetJob)} (or send <code>/resolve ${refHint} &lt;instructions&gt;</code>).`,
+          msgId,
+          { force_reply: true, selective: true } as unknown as InlineKeyboardMarkup
+        )
+        .catch(() =>
+          this.sendMessageWithReplyFallback(
+            chatId,
+            `✏️ Reply directly to this message with instructions for ${this.formatJobTag(targetJob)} (or send <code>/resolve ${refHint} &lt;instructions&gt;</code>).`,
+            msgId
+          )
+        );
       return { handled: true, command: '/resolve', jobUuid: targetJob.job_uuid, success: true, callbackAnswered: true };
+    }
+
+    if (action === 'skip_opt') {
+      const res = await this.executeResolve(
+        targetJob,
+        senderId,
+        senderUsername,
+        chatId,
+        msgId,
+        'Skip any unanswered optional fields, proceed with verified profile fields + required entries only, capture verification screenshot, and emit checkpoint.'
+      );
+      await answer(res.success ? 'Skipping optional fields...' : res.reason || 'Failed');
+      return { ...res, callbackAnswered: true };
+    }
+
+    if (action === 'reject_wait') {
+      const res = await this.executeRejected(
+        targetJob,
+        senderId,
+        senderUsername,
+        chatId,
+        msgId,
+        'Rejected at human input prompt via inline button'
+      );
+      await answer(res.success ? 'Job aborted' : res.reason || 'Reject failed');
+      return { ...res, callbackAnswered: true };
+    }
+
+    if (action === 'save_ans') {
+      const history = this.queueRepo.getResolveGuidanceHistory(targetJob.job_uuid);
+      const noteToSave = history[history.length - 1] ?? targetJob.resolution_notes ?? '';
+      if (!noteToSave || !noteToSave.trim()) {
+        await answer('No guidance found to save');
+        return { handled: true, command: 'cb:save_ans', jobUuid: targetJob.job_uuid, success: false, callbackAnswered: true };
+      }
+      const { added, entries } = addLearnedAnswer(
+        this.config.paths.configDir,
+        noteToSave,
+        targetJob.company_name
+      );
+      await answer(added ? `Saved! (${entries.length} total)` : 'Already saved');
+      return { handled: true, command: 'cb:save_ans', jobUuid: targetJob.job_uuid, success: true, callbackAnswered: true };
     }
 
     if (action === 'inspect') {
@@ -387,7 +470,36 @@ export class SolverService {
     const chatId = msg.chat.id;
 
     const parsedSlash = parseSlashCommand(text);
+    const replyText = msg.reply_to_message?.text || msg.reply_to_message?.caption;
+
+    // 0. Zero-command reply UX: authorized admin replying with plain text to an active INPUT REQUIRED / VERIFICATION card
     if (!parsedSlash) {
+      if (
+        text &&
+        !text.startsWith('/') &&
+        replyText &&
+        this.isAllowedSolverChat(chatId) &&
+        this.isAuthorizedAdmin(senderId)
+      ) {
+        const hasJobRef = /#JOB-[0-9a-f-]{4,}|#\d{2}\b/i.test(replyText);
+        if (hasJobRef) {
+          const { job: repliedJob } = this.resolveTargetJob(undefined, replyText);
+          if (
+            repliedJob &&
+            (repliedJob.status === CanonicalState.AWAITING_INPUT ||
+              repliedJob.status === CanonicalState.PAUSED_WAITING_VERIFICATION)
+          ) {
+            return this.executeResolve(
+              repliedJob,
+              senderId,
+              senderUsername,
+              chatId,
+              msg.message_id,
+              text
+            );
+          }
+        }
+      }
       return { handled: false, success: false };
     }
 
@@ -404,11 +516,130 @@ export class SolverService {
       return { handled: true, command, success: false, reason: 'Unauthorized user' };
     }
 
+    // 2. Solver-global utility commands (require no target job)
+    if (command === '/list' || command === '/jobs') {
+      const jobs = this.queueRepo.listJobs(10, 0);
+      if (jobs.length === 0) {
+        await this.sendMessageWithReplyFallback(chatId, 'ℹ️ No jobs recorded yet.', msg.message_id);
+        return { handled: true, command, success: true };
+      }
+      const lines = jobs.map((j) => {
+        const tag = j.short_code ? `<code>#${escapeHtml(j.short_code)}</code>` : `<code>${escapeHtml(j.job_uuid.slice(0, 8))}</code>`;
+        return `• ${tag} <b>${escapeHtml(scrubCardSecrets(j.company_name))}</b> — ${escapeHtml(scrubCardSecrets(j.role_title))} [<code>${escapeHtml(j.status)}</code>]`;
+      });
+      await this.sendMessageWithReplyFallback(
+        chatId,
+        `📋 <b>RECENT JOBS (Last ${jobs.length}):</b>\n${lines.join('\n')}\n\n💡 <i>Use 2-digit code with commands, e.g. <code>/done 01</code> or <code>/resolve 01 ...</code></i>`,
+        msg.message_id
+      );
+      return { handled: true, command, success: true };
+    }
+
+    if (command === '/reset_ids') {
+      const next = this.queueRepo.resetShortCodeSequence(1);
+      await this.sendMessageWithReplyFallback(
+        chatId,
+        `🔄 <b>Job ID Counter Reset:</b> Next enqueued job will be assigned <code>#${String(next).padStart(2, '0')}</code> (active non-terminal IDs are preserved safely).`,
+        msg.message_id
+      );
+      return { handled: true, command, success: true };
+    }
+
+    if (command === '/status') {
+      const active = this.queueRepo.getActiveJob();
+      const pending = (
+        this.db.prepare("SELECT COUNT(*) as cnt FROM queue_jobs WHERE status = 'QUEUED'").get() as {
+          cnt: number;
+        }
+      ).cnt;
+      const telemetry = await new ResourceTelemetryProvider(
+        this.config.telemetry,
+        this.config.paths.workspaceRoot
+      ).getMetrics();
+      const swapPart = telemetry.freeSwapMb !== undefined ? ` | Swap: ${telemetry.freeSwapMb}/${telemetry.totalSwapMb}MB free` : '';
+      const activeLine = active
+        ? `${this.formatJobTag(active)} (${escapeHtml(scrubCardSecrets(active.company_name))} — <code>${escapeHtml(active.status)}</code>)`
+        : 'IDLE (Unlocked)';
+      await this.sendMessageWithReplyFallback(
+        chatId,
+        `📊 <b>JOBAUTOM STATUS:</b>\n• <b>Active:</b> ${activeLine}\n• <b>Pending Queue:</b> ${pending}\n• <b>Memory:</b> ${telemetry.freeRamMb}/${telemetry.totalRamMb}MB avail${swapPart}\n• <b>RSS Watchdog Cap:</b> ${this.config.telemetry.maxWorkerRssMb}MB (${this.config.telemetry.rssWatchdogGraceSec ?? 10}s grace)`,
+        msg.message_id
+      );
+      return { handled: true, command, success: true };
+    }
+
+    if (command === '/remember') {
+      const note = parsedSlash.argsText.trim();
+      if (!note) {
+        await this.sendMessageWithReplyFallback(
+          chatId,
+          '⚠️ Usage: <code>/remember Google Drive resume link: https://...</code>',
+          msg.message_id
+        );
+        return { handled: true, command, success: false, reason: 'Empty note' };
+      }
+      const { entries } = addLearnedAnswer(this.config.paths.configDir, note);
+      await this.sendMessageWithReplyFallback(
+        chatId,
+        `💾 <b>Saved Answer #${entries.length}:</b> Future forms will automatically see this answer.`,
+        msg.message_id
+      );
+      return { handled: true, command, success: true };
+    }
+
+    if (command === '/learned') {
+      const entries = loadLearnedAnswers(this.config.paths.configDir);
+      if (entries.length === 0) {
+        await this.sendMessageWithReplyFallback(
+          chatId,
+          'ℹ️ No saved reusable answers yet. Use <code>/remember &lt;fact&gt;</code> or tap 💾 after <code>/resolve</code>.',
+          msg.message_id
+        );
+        return { handled: true, command, success: true };
+      }
+      const lines = entries.map((e, i) => `${i + 1}) ${escapeHtml(truncateLearned(scrubCardSecrets(e.note)))}`);
+      await this.sendMessageWithReplyFallback(
+        chatId,
+        `🧠 <b>SAVED ANSWERS (${entries.length}):</b>\n${lines.join('\n')}\n\n<i>Remove any entry with <code>/forget &lt;number&gt;</code>.</i>`,
+        msg.message_id
+      );
+      return { handled: true, command, success: true };
+    }
+
+    if (command === '/forget') {
+      const idx = Number.parseInt(parsedSlash.argsText.trim(), 10);
+      const removed = removeLearnedAnswer(this.config.paths.configDir, idx);
+      if (!removed) {
+        await this.sendMessageWithReplyFallback(
+          chatId,
+          '⚠️ Usage: <code>/forget &lt;number&gt;</code> (see <code>/learned</code>).',
+          msg.message_id
+        );
+        return { handled: true, command, success: false, reason: 'Invalid index' };
+      }
+      await this.sendMessageWithReplyFallback(
+        chatId,
+        `🗑️ Forgot saved answer #${idx}.`,
+        msg.message_id
+      );
+      return { handled: true, command, success: true };
+    }
+
     const argsTokens = parsedSlash.argsText ? parsedSlash.argsText.split(/\s+/).filter(Boolean) : [];
     const firstArg = argsTokens[0];
-    const hasExplicitTicketArg = Boolean(
-      firstArg && (/^#?JOB-/i.test(firstArg) || /^[0-9a-f]{8}(?:-[0-9a-f-]{4,})?$/i.test(firstArg))
+    const isStandardJobArg = Boolean(
+      firstArg &&
+        (/^#?JOB-/i.test(firstArg) ||
+          /^[0-9a-f]{8}(?:-[0-9a-f-]{4,})?$/i.test(firstArg) ||
+          /^#\d{1,2}$/.test(firstArg))
     );
+    const isBareNumberId = Boolean(
+      firstArg &&
+        /^\d{1,2}$/.test(firstArg) &&
+        (command !== '/resolve' ||
+          (argsTokens.length > 1 && this.queueRepo.getByShortUuid(firstArg) !== null))
+    );
+    const hasExplicitTicketArg = isStandardJobArg || isBareNumberId;
     const remainingArgs = (hasExplicitTicketArg ? argsTokens.slice(1) : argsTokens).join(' ').trim();
 
     if (command === '/force_unlock') {
@@ -467,7 +698,6 @@ export class SolverService {
       }
     }
 
-    const replyText = msg.reply_to_message?.text || msg.reply_to_message?.caption;
     const { job: targetJob, error: resolveError } = this.resolveTargetJob(
       hasExplicitTicketArg ? firstArg : undefined,
       replyText
@@ -598,14 +828,16 @@ export class SolverService {
     replyToMessageId?: number
   ): Promise<SolverCommandResult> {
     const safeError = targetJob.error_reason ? maskPiiValue('error', targetJob.error_reason) : 'None';
+    const priorResolve = this.queueRepo.getResolveGuidanceHistory(targetJob.job_uuid);
     const debugInfo = [
-      `🔍 <b>JOB INSPECTION:</b> <code>#JOB-${escapeHtml(targetJob.job_uuid.slice(0, 8))}</code>`,
+      `🔍 <b>JOB INSPECTION:</b> ${this.formatJobTag(targetJob)}`,
       `• <b>Company:</b> ${escapeHtml(scrubCardSecrets(targetJob.company_name))}`,
       `• <b>Role:</b> ${escapeHtml(scrubCardSecrets(targetJob.role_title))}`,
       `• <b>Status:</b> <code>${escapeHtml(targetJob.status)}</code>`,
       `• <b>Leased By:</b> <code>${escapeHtml(targetJob.leased_by_worker || 'None')}</code>`,
       `• <b>Retries:</b> ${targetJob.retry_count}/${targetJob.max_retries}`,
       `• <b>Checkpoint:</b> <code>${escapeHtml(targetJob.checkpoint_id || 'None')}</code>`,
+      `• <b>Prior /resolve Notes:</b> ${priorResolve.length}`,
       `• <b>Workspace:</b> <code>${escapeHtml(targetJob.workspace_dir || 'None')}</code>`,
       `• <b>Last Error:</b> <code>${escapeHtml(safeError)}</code>`,
     ].join('\n');
@@ -1081,10 +1313,21 @@ export class SolverService {
       }
     }
 
+    const shortUuid = targetJob.job_uuid.slice(0, 8);
     await this.sendMessageWithReplyFallback(
       chatId,
-      `✏️ <b>Instructions Injected:</b> Guidance applied for <code>#JOB-${escapeHtml(targetJob.job_uuid.slice(0, 8))}</code>. Agent will adjust fields and capture a fresh checkpoint.`,
-      replyToMessageId
+      `✏️ <b>Instructions Injected:</b> Guidance applied for ${this.formatJobTag(targetJob)}. Agent will adjust fields and capture a fresh checkpoint.`,
+      replyToMessageId,
+      {
+        inline_keyboard: [
+          [
+            {
+              text: '💾 Save Answers for Future Forms',
+              callback_data: `save_ans:${shortUuid}`,
+            },
+          ],
+        ],
+      }
     );
     return { handled: true, command: '/resolve', jobUuid: targetJob.job_uuid, success: true };
   }

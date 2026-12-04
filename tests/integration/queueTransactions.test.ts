@@ -774,3 +774,98 @@ test('Iteration 2 Regression: Fail-Closed Expiry Timestamps, QUEUED expectedLeas
   assert.equal(exactBoundaryRes.ok, false);
   assert.equal(exactBoundaryRes.status, 'EXPIRED');
 });
+
+test('QueueRepository: 2-digit short_code assignment, /reset_ids counter, sticky resolve history & lease refresh on resume', () => {
+  const db = new DatabaseSync(':memory:');
+  runMigrations(db);
+  const repo = new QueueRepository(db);
+
+  const j1 = repo.enqueue({
+    jobUuid: '11111111-1111-4111-8111-111111111111',
+    telegramChatId: -1001,
+    telegramMessageId: 101,
+    telegramUserId: 777,
+    dedupHash: 'short-code-1',
+    companyName: 'Alpha',
+    roleTitle: 'SDE',
+    channelType: 'GOOGLE_FORM',
+    canonicalPayloadJson: '{}',
+  });
+  const j2 = repo.enqueue({
+    jobUuid: '22222222-2222-4222-8222-222222222222',
+    telegramChatId: -1001,
+    telegramMessageId: 102,
+    telegramUserId: 777,
+    dedupHash: 'short-code-2',
+    companyName: 'Beta',
+    roleTitle: 'SWE',
+    channelType: 'GOOGLE_FORM',
+    canonicalPayloadJson: '{}',
+  });
+
+  assert.equal(j1.job?.short_code, '01');
+  assert.equal(j2.job?.short_code, '02');
+  assert.equal(repo.getByShortUuid('01')?.job_uuid, j1.job?.job_uuid);
+  assert.equal(repo.getByShortUuid('#02')?.job_uuid, j2.job?.job_uuid);
+
+  // Dequeue #01, pause in AWAITING_INPUT, expire lease_expires_at in the past, then resume via /resolve
+  repo.dequeueNext('w-lease', 60);
+  repo.transition(j1.job!.job_uuid, CanonicalState.RUNNING, 'WORKER');
+  repo.transition(j1.job!.job_uuid, CanonicalState.AWAITING_INPUT, 'WORKER', null, 'Need Drive URL');
+  db.exec(`UPDATE queue_jobs SET lease_expires_at = datetime('now', '-600 seconds') WHERE job_uuid = '${j1.job!.job_uuid}'`);
+
+  const resumed = repo.transition({
+    jobUuid: j1.job!.job_uuid,
+    fromStatus: CanonicalState.AWAITING_INPUT,
+    toStatus: CanonicalState.RUNNING,
+    actor: 'ADMIN',
+    operatorId: 777,
+    reason: 'Drive URL: https://drive.google.com/abc',
+    patch: { command: '/resolve', notes: 'Drive URL: https://drive.google.com/abc' },
+  });
+  assert.equal(resumed.status, CanonicalState.RUNNING);
+  // Lease MUST have been refreshed into the future -> reclaimStaleLeases must NOT kill it!
+  assert.equal(repo.reclaimStaleLeases().length, 0);
+
+  // Sticky resolve history survives transient failure overwrite
+  repo.recordFailureAndScheduleRetry({
+    jobUuid: j1.job!.job_uuid,
+    actor: 'SYSTEM',
+    reason: 'Transient failure',
+  });
+  const history = repo.getResolveGuidanceHistory(j1.job!.job_uuid);
+  assert.deepEqual(history, ['Drive URL: https://drive.google.com/abc']);
+
+  // Reset IDs skips still-active 01/02 safely when allocating
+  assert.equal(repo.resetShortCodeSequence(1), 1);
+  const j3 = repo.enqueue({
+    jobUuid: '33333333-3333-4333-8333-333333333333',
+    telegramChatId: -1001,
+    telegramMessageId: 103,
+    telegramUserId: 777,
+    dedupHash: 'short-code-3',
+    companyName: 'Gamma',
+    roleTitle: 'MLE',
+    channelType: 'GOOGLE_FORM',
+    canonicalPayloadJson: '{}',
+  });
+  assert.equal(j3.job?.short_code, '03');
+
+  // Once active jobs are terminal, reset assigns #01 again
+  repo.cancelJob({ jobUuid: j1.job!.job_uuid, allowActive: true });
+  repo.cancelJob({ jobUuid: j2.job!.job_uuid, allowActive: true });
+  repo.cancelJob({ jobUuid: j3.job!.job_uuid, allowActive: true });
+  repo.resetShortCodeSequence(1);
+  const j4 = repo.enqueue({
+    jobUuid: '44444444-4444-4444-8444-444444444444',
+    telegramChatId: -1001,
+    telegramMessageId: 104,
+    telegramUserId: 777,
+    dedupHash: 'short-code-4',
+    companyName: 'Delta',
+    roleTitle: 'BE',
+    channelType: 'GOOGLE_FORM',
+    canonicalPayloadJson: '{}',
+  });
+  assert.equal(j4.job?.short_code, '01');
+});

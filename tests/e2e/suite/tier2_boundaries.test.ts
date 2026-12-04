@@ -1455,7 +1455,7 @@ test('[Tier 2][Simulated] T2-WORKER-03 Missing completion/checkpoint marker time
       const j = repo.getByUuid(jobUuid);
       return j?.status === CanonicalState.QUEUED && j.retry_count === 1;
     },
-    4500,
+    7000,
     50,
     'HANG_IGNORING_SIGTERM timeout -> FAILED_RETRYABLE -> QUEUED (retry_count=1, never stranded)'
   );

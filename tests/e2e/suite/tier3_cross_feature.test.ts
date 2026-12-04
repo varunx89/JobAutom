@@ -1545,7 +1545,7 @@ test('[Simulated Contract] AS-17, AS-24: Mid-transaction failure leaves zero par
   runMigrations(db);
 
   const vRow = db.prepare('SELECT MAX(version) as v FROM schema_migrations').get() as { v: number };
-  assert.equal(vRow.v, 2);
+  assert.equal(vRow.v, 3);
 
   const repo = new QueueRepository(db);
   const uuid = crypto.randomUUID();

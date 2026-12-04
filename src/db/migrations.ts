@@ -402,6 +402,32 @@ function applyMigration2(db: DatabaseSync): void {
   `);
 }
 
+function applyMigration3(db: DatabaseSync): void {
+  const cols = db.prepare('PRAGMA table_info(queue_jobs);').all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === 'short_code')) {
+    db.exec(`
+      ALTER TABLE queue_jobs ADD COLUMN short_code TEXT;
+      CREATE INDEX IF NOT EXISTS idx_queue_short_code ON queue_jobs (short_code, queue_id DESC);
+    `);
+  }
+
+  const rows = db
+    .prepare('SELECT queue_id FROM queue_jobs ORDER BY queue_id ASC')
+    .all() as Array<{ queue_id: number }>;
+  const upd = db.prepare('UPDATE queue_jobs SET short_code = ? WHERE queue_id = ?');
+  let seq = 0;
+  for (const r of rows) {
+    seq = (seq % 99) + 1;
+    upd.run(String(seq).padStart(2, '0'), r.queue_id);
+  }
+  const nextSeq = (seq % 99) + 1;
+  db.prepare(
+    `INSERT INTO system_metadata (key, value, updated_at)
+     VALUES ('job_short_code_seq', ?, CURRENT_TIMESTAMP)
+     ON CONFLICT(key) DO NOTHING`
+  ).run(String(nextSeq));
+}
+
 export function runMigrations(db: DatabaseSync): void {
   db.exec('PRAGMA foreign_keys = OFF;');
   try {
@@ -423,6 +449,11 @@ export function runMigrations(db: DatabaseSync): void {
       if (currentVersion < 2) {
         applyMigration2(db);
         db.prepare('INSERT INTO schema_migrations (version) VALUES (2);').run();
+      }
+
+      if (currentVersion < 3) {
+        applyMigration3(db);
+        db.prepare('INSERT INTO schema_migrations (version) VALUES (3);').run();
       }
 
       const preCommitFk = db.prepare('PRAGMA foreign_key_check;').all();

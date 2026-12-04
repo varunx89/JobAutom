@@ -265,7 +265,7 @@ test('Migrations: Non-Destructive v1 -> v2 Upgrade on Temp Backup Copy & Populat
       runMigrations(db); // Idempotency check
 
       const ver = db.prepare('SELECT MAX(version) as v FROM schema_migrations').get() as { v: number };
-      assert.equal(ver.v, 2);
+      assert.equal(ver.v, 3);
       assert.equal(db.prepare('PRAGMA foreign_key_check;').all().length, 0);
       const ic = db.prepare('PRAGMA integrity_check;').get() as { integrity_check: string };
       assert.equal(ic.integrity_check, 'ok');

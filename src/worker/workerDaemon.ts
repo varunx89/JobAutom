@@ -9,6 +9,7 @@ import type { AppConfig as AppConfigType } from '../config/types.ts';
 import { recordAuditEvent } from '../db/auditRepo.ts';
 import { ConflictError, QueueRepository, StaleLeaseError, type QueueJobRecord } from '../db/queueRepo.ts';
 import { computeProfileFingerprint, loadCandidateProfile, verifyFactualIntegrity } from '../domain/candidate.ts';
+import { loadLearnedAnswers } from '../domain/learnedAnswers.ts';
 import { sanitizeNameForFilename } from '../domain/payload.ts';
 import { CanonicalState } from '../domain/states.ts';
 import { SubprocessAgyAdapter } from '../adapters/cli/agyAdapter.ts';
@@ -21,6 +22,7 @@ import { scrubSecrets } from '../archiver/scrubber.ts';
 import {
   escapeHtml,
   formatArchiveRetryAlertCard,
+  formatAwaitingInputCard,
   formatCompletionCard,
   formatHumanWaitReminderCard,
   formatProgressCard,
@@ -67,6 +69,8 @@ interface ActiveSession {
   sessionNonce: string;
   conversationId?: string;
   resuming?: boolean;
+  finalizing?: boolean;
+  rssExceededSinceMs?: number;
   startTime: number;
   submitStartTime: number | null;
   humanWaitStartTime: number | null;
@@ -555,7 +559,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
         return;
       }
 
-      if (!session.resuming && !session.instance.isAlive && !session.completionReceived) {
+      if (!session.resuming && !session.finalizing && !session.instance.isAlive && !session.completionReceived) {
         await this.handleFatalError(currentJob, 'Subprocess exited without completion signal');
       }
       return;
@@ -812,6 +816,8 @@ export class WorkerDaemon implements SolverWorkerBridge {
       );
 
       const sessionNonce = randomUUID().replace(/-/g, '');
+      const learnedAnswers = loadLearnedAnswers(this.config.paths.configDir).map((entry) => entry.note);
+      const priorResolveGuidance = this.queueRepo.getResolveGuidanceHistory(job.job_uuid);
       const systemPrompt = buildSystemPrompt(
         canonicalPayload,
         profile,
@@ -819,7 +825,12 @@ export class WorkerDaemon implements SolverWorkerBridge {
         rawJobText,
         this.config.skills.browserCdpEndpoint,
         this.config.skills.agenticleafEndpoint,
-        sessionNonce
+        sessionNonce,
+        {
+          shortCode: job.short_code,
+          learnedAnswers,
+          priorResolveGuidance,
+        }
       );
       fs.writeFileSync(paths.systemPromptPath, systemPrompt, { mode: 0o600 });
 
@@ -1076,8 +1087,13 @@ export class WorkerDaemon implements SolverWorkerBridge {
             this.activeSession.instance === instance
         );
 
-      // Start child process-tree RSS watchdog (TC-19)
+      // Start sustained child process-tree RSS watchdog (TC-19 + spike tolerance)
       if (instance.pid && instance.pid > 0 && instance.pid !== process.pid && this.config.telemetry.maxWorkerRssMb > 0) {
+        const rssCapMb = this.config.telemetry.maxWorkerRssMb;
+        const graceMs = Math.max(0, (this.config.telemetry.rssWatchdogGraceSec ?? 10) * 1000);
+        const emergencyCapMb = Math.round(rssCapMb * 1.5);
+        session.rssExceededSinceMs = undefined;
+
         session.rssWatchdogTimer = setInterval(() => {
           if (!isCurrentInstance()) return;
           const dbRow = this.queueRepo.getByUuid(job.job_uuid);
@@ -1085,14 +1101,27 @@ export class WorkerDaemon implements SolverWorkerBridge {
             return;
           }
           const rssMb = getProcessTreeRssMb(instance.pid!);
-          if (rssMb > this.config.telemetry.maxWorkerRssMb) {
-            if (session.rssWatchdogTimer) {
-              clearInterval(session.rssWatchdogTimer);
-              session.rssWatchdogTimer = undefined;
-            }
-            const reason = `memory_watchdog_kill: process tree RSS ${rssMb}MB exceeded cap ${this.config.telemetry.maxWorkerRssMb}MB`;
-            this.handleFatalError(session.job, reason).catch(() => {});
+          if (rssMb <= rssCapMb) {
+            session.rssExceededSinceMs = undefined;
+            return;
           }
+
+          const now = Date.now();
+          if (session.rssExceededSinceMs === undefined) {
+            session.rssExceededSinceMs = now;
+          }
+          const exceededForMs = now - session.rssExceededSinceMs;
+          const isExtremeRunaway = rssMb >= emergencyCapMb;
+          if (!isExtremeRunaway && exceededForMs < graceMs) {
+            return;
+          }
+
+          if (session.rssWatchdogTimer) {
+            clearInterval(session.rssWatchdogTimer);
+            session.rssWatchdogTimer = undefined;
+          }
+          const reason = `memory_watchdog_kill: process tree RSS ${rssMb}MB exceeded cap ${rssCapMb}MB (${isExtremeRunaway ? 'extreme_spike' : `sustained ${Math.round(exceededForMs / 1000)}s`})`;
+          this.handleFatalError(session.job, reason).catch(() => {});
         }, 400);
         session.rssWatchdogTimer.unref?.();
       }
@@ -1145,7 +1174,8 @@ export class WorkerDaemon implements SolverWorkerBridge {
               prog.step,
               5,
               msg,
-              prog.percent
+              prog.percent,
+              latest.short_code
             );
             await this.primaryBotClient.editMessageText(targetChatId, targetMsgId, cardText).catch(() => {});
           }
@@ -1248,7 +1278,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
               );
             }
           } else if (st === CanonicalState.RUNNING || st === CanonicalState.PREPARING) {
-            if (!session.completionReceived) {
+            if (!session.completionReceived && !session.finalizing && !session.resuming) {
               await this.handleFatalError(
                 latest,
                 `Subprocess exited (code=${code}, signal=${signal}) without completion or checkpoint`
@@ -1367,9 +1397,15 @@ export class WorkerDaemon implements SolverWorkerBridge {
 
     session.humanWaitStartTime = Date.now();
     this.triggerRemoteSyncHook('awaiting_input');
-    await this.sendSolverMessage(
-      `⏸️ <b>INPUT REQUIRED:</b> <code>#JOB-${escapeHtml(job.job_uuid.slice(0, 8))}</code>\n<b>Target:</b> ${escapeHtml(scrubCardSecrets(job.company_name))} — ${escapeHtml(scrubCardSecrets(job.role_title))}\n<b>Question:</b> ${escapeHtml(scrubCardSecrets(reason))}\n\nReply with <code>/resolve #JOB-${escapeHtml(job.job_uuid.slice(0, 8))} &lt;guidance&gt;</code> or <code>/rejected #JOB-${escapeHtml(job.job_uuid.slice(0, 8))}</code>.`
+    const latestJob = this.queueRepo.getByUuid(job.job_uuid) ?? job;
+    const awaitingCard = formatAwaitingInputCard(
+      latestJob.job_uuid,
+      latestJob.company_name,
+      latestJob.role_title,
+      reason,
+      latestJob.short_code
     );
+    await this.sendSolverCardMessage(awaitingCard.text, awaitingCard.keyboard);
   }
 
   /**
@@ -1384,122 +1420,128 @@ export class WorkerDaemon implements SolverWorkerBridge {
     const paths = session.paths;
     const profile = this.ensureProfileLoaded();
 
-    this.scanWorkspaceLogsForLeaks(session);
-    if (session.securityAborted) return;
-
-    const validPng = isValidPngFile(paths.verificationScreenshotPath);
-    if (!validPng) {
-      await this.handleFatalError(
-        job,
-        'CHECKPOINT_MISSING_EVIDENCE: verification_fullpage.png is missing, empty, or invalid PNG'
-      );
-      return;
-    }
-
-    if (!fs.existsSync(paths.preSubmissionSummaryPath)) {
-      await this.handleFatalError(
-        job,
-        'CHECKPOINT_MISSING_EVIDENCE: pre_submission_summary.json is missing'
-      );
-      return;
-    }
-
-    let summary: Record<string, unknown>;
+    session.finalizing = true;
     try {
-      const parsed = JSON.parse(fs.readFileSync(paths.preSubmissionSummaryPath, 'utf8'));
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error('pre_submission_summary.json must be a JSON object');
-      }
-      summary = parsed as Record<string, unknown>;
-    } catch (err: any) {
-      await this.handleFatalError(
-        job,
-        `CHECKPOINT_MISSING_EVIDENCE: invalid pre_submission_summary.json: ${err?.message ?? err}`
-      );
-      return;
-    }
+      this.scanWorkspaceLogsForLeaks(session);
+      if (session.securityAborted) return;
 
-    const integrity = verifyFactualIntegrity(profile, summary);
-    if (!integrity.verified) {
-      await this.handleFatalError(
-        job,
-        `FACTUAL_INTEGRITY_VIOLATION: ${integrity.discrepancies.join('; ')}`
-      );
-      return;
-    }
-
-    const checkpointId = `cp-${randomUUID().slice(0, 12)}`;
-    const submitAuthToken = randomUUID().replace(/-/g, '');
-    const approvalNonceHash = crypto
-      .createHash('sha256')
-      .update(submitAuthToken, 'utf8')
-      .digest('hex');
-
-    this.checkpointTokens.set(`${job.job_uuid}:${checkpointId}`, {
-      submitAuthToken,
-      approvalNonceHash,
-      consumed: false,
-    });
-
-    const latestJob = this.queueRepo.getByUuid(job.job_uuid) ?? job;
-    const { text, keyboard } = formatSolverCard(
-      latestJob.job_uuid,
-      latestJob.company_name ?? 'Unknown',
-      latestJob.role_title ?? 'Unknown',
-      latestJob.channel_type,
-      latestJob.application_url ?? undefined,
-      summary,
-      checkpointId
-    );
-
-    const solverChatId = this.config.telegram.solverChatId || null;
-    let solverMessageId: number | null = null;
-    if (solverChatId) {
-      const screenshotBuf = fs.readFileSync(paths.verificationScreenshotPath);
-      try {
-        const sent = await this.solverBotClient.sendPhoto(
-          solverChatId,
-          screenshotBuf,
-          text,
-          undefined,
-          keyboard
+      const validPng = isValidPngFile(paths.verificationScreenshotPath);
+      if (!validPng) {
+        await this.handleFatalError(
+          job,
+          'CHECKPOINT_MISSING_EVIDENCE: verification_fullpage.png is missing, empty, or invalid PNG'
         );
-        solverMessageId = sent?.message_id ?? null;
-      } catch {
+        return;
+      }
+
+      if (!fs.existsSync(paths.preSubmissionSummaryPath)) {
+        await this.handleFatalError(
+          job,
+          'CHECKPOINT_MISSING_EVIDENCE: pre_submission_summary.json is missing'
+        );
+        return;
+      }
+
+      let summary: Record<string, unknown>;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(paths.preSubmissionSummaryPath, 'utf8'));
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('pre_submission_summary.json must be a JSON object');
+        }
+        summary = parsed as Record<string, unknown>;
+      } catch (err: any) {
+        await this.handleFatalError(
+          job,
+          `CHECKPOINT_MISSING_EVIDENCE: invalid pre_submission_summary.json: ${err?.message ?? err}`
+        );
+        return;
+      }
+
+      const integrity = verifyFactualIntegrity(profile, summary);
+      if (!integrity.verified) {
+        await this.handleFatalError(
+          job,
+          `FACTUAL_INTEGRITY_VIOLATION: ${integrity.discrepancies.join('; ')}`
+        );
+        return;
+      }
+
+      const checkpointId = `cp-${randomUUID().slice(0, 12)}`;
+      const submitAuthToken = randomUUID().replace(/-/g, '');
+      const approvalNonceHash = crypto
+        .createHash('sha256')
+        .update(submitAuthToken, 'utf8')
+        .digest('hex');
+
+      this.checkpointTokens.set(`${job.job_uuid}:${checkpointId}`, {
+        submitAuthToken,
+        approvalNonceHash,
+        consumed: false,
+      });
+
+      const latestJob = this.queueRepo.getByUuid(job.job_uuid) ?? job;
+      const { text, keyboard } = formatSolverCard(
+        latestJob.job_uuid,
+        latestJob.company_name ?? 'Unknown',
+        latestJob.role_title ?? 'Unknown',
+        latestJob.channel_type,
+        latestJob.application_url ?? undefined,
+        summary,
+        checkpointId,
+        latestJob.short_code
+      );
+
+      const solverChatId = this.config.telegram.solverChatId || null;
+      let solverMessageId: number | null = null;
+      if (solverChatId) {
+        const screenshotBuf = fs.readFileSync(paths.verificationScreenshotPath);
         try {
-          const sent = await this.solverBotClient.sendMessage(
+          const sent = await this.solverBotClient.sendPhoto(
             solverChatId,
+            screenshotBuf,
             text,
             undefined,
             keyboard
           );
           solverMessageId = sent?.message_id ?? null;
         } catch {
-          // Best-effort
+          try {
+            const sent = await this.solverBotClient.sendMessage(
+              solverChatId,
+              text,
+              undefined,
+              keyboard
+            );
+            solverMessageId = sent?.message_id ?? null;
+          } catch {
+            // Best-effort
+          }
         }
       }
-    }
 
-    const approvalExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
-    try {
-      const pausedJob = this.queueRepo.setCheckpoint({
-        jobUuid: job.job_uuid,
-        checkpointId,
-        approvalNonceHash,
-        approvalExpiresAt,
-        solverChatId,
-        solverMessageId,
-        expectedWorkerId: this.config.queue.workerInstanceId,
-        expectedLeaseEpoch: session.leaseEpoch,
-        notes: `Checkpoint ${checkpointId} verified and dispatched to Solver`,
-      });
-      session.job = pausedJob;
-      session.humanWaitStartTime = Date.now();
-      this.triggerRemoteSyncHook('checkpoint');
-    } catch (err) {
-      if (err instanceof ConflictError || err instanceof StaleLeaseError) {
-        await this.terminateActiveSession(job.job_uuid, session.instance.pid ?? null, 'SIGTERM');
+      const approvalExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+      try {
+        const pausedJob = this.queueRepo.setCheckpoint({
+          jobUuid: job.job_uuid,
+          checkpointId,
+          approvalNonceHash,
+          approvalExpiresAt,
+          solverChatId,
+          solverMessageId,
+          expectedWorkerId: this.config.queue.workerInstanceId,
+          expectedLeaseEpoch: session.leaseEpoch,
+          notes: `Checkpoint ${checkpointId} verified and dispatched to Solver`,
+        });
+        session.job = pausedJob;
+        session.humanWaitStartTime = Date.now();
+        this.triggerRemoteSyncHook('checkpoint');
+      } catch (err) {
+        if (err instanceof ConflictError || err instanceof StaleLeaseError) {
+          await this.terminateActiveSession(job.job_uuid, session.instance.pid ?? null, 'SIGTERM');
+        }
       }
+    } finally {
+      session.finalizing = false;
     }
   }
 
@@ -1584,15 +1626,12 @@ export class WorkerDaemon implements SolverWorkerBridge {
     session.humanWaitStartTime = null;
 
     try {
-      if (session.instance.isAlive) {
-        await session.instance.sendInput(`APPROVE_SUBMISSION:${submitToken}`);
-      } else {
-        await this.resumeAgyTurn(
-          session,
-          'resume_submit.md',
-          `[AUTHORIZATION GRANTED]\nA human administrator has authorized final submission.\nSubmit the prepared application NOW using authorization token APPROVE_SUBMISSION:${submitToken}, save screenshots/submission_receipt.png, and output:\n[JOB_EVENT:${session.sessionNonce}] [[JOB_COMPLETED_SUCCESSFULLY]]\n`
-        );
-      }
+      await this.dispatchTurnOrResume(
+        session,
+        `APPROVE_SUBMISSION:${submitToken}`,
+        'resume_submit.md',
+        `[AUTHORIZATION GRANTED]\nA human administrator has authorized final submission.\nSubmit the prepared application NOW using authorization token APPROVE_SUBMISSION:${submitToken}, save screenshots/submission_receipt.png, and output:\n[JOB_EVENT:${session.sessionNonce}] [[JOB_COMPLETED_SUCCESSFULLY]]\n`
+      );
     } finally {
       session.resuming = false;
     }
@@ -1609,19 +1648,40 @@ export class WorkerDaemon implements SolverWorkerBridge {
     session.humanWaitStartTime = null;
     session.startTime = Date.now();
     try {
-      if (session.instance.isAlive) {
-        await session.instance.sendInput(instructions);
-      } else {
-        await this.resumeAgyTurn(
-          session,
-          'resume_guidance.md',
-          `[OPERATOR GUIDANCE]\n${instructions}\n\nApply this guidance to the current application in this workspace. When ready for final pre-submission review, output:\n[JOB_EVENT:${session.sessionNonce}] [[JOB_CHECKPOINT_VERIFICATION_REQUIRED]]\n`
-        );
-      }
+      await this.dispatchTurnOrResume(
+        session,
+        instructions,
+        'resume_guidance.md',
+        `[OPERATOR GUIDANCE]\n${instructions}\n\nApply this guidance to the current application in this workspace. When ready for final pre-submission review, output:\n[JOB_EVENT:${session.sessionNonce}] [[JOB_CHECKPOINT_VERIFICATION_REQUIRED]]\n`
+      );
     } finally {
       session.resuming = false;
     }
     return true;
+  }
+
+  private async dispatchTurnOrResume(
+    session: ActiveSession,
+    liveStdinInput: string,
+    resumeFilename: string,
+    resumePrompt: string
+  ): Promise<void> {
+    if (session.instance.isAlive) {
+      try {
+        await session.instance.sendInput(liveStdinInput);
+        return;
+      } catch (err: any) {
+        const msg = String(err?.message ?? err ?? '');
+        const isClosedPipe =
+          !session.instance.isAlive ||
+          err?.code === 'EPIPE' ||
+          /epipe|not alive|closed|destroyed|ended/i.test(msg);
+        if (!isClosedPipe) {
+          throw err;
+        }
+      }
+    }
+    await this.resumeAgyTurn(session, resumeFilename, resumePrompt);
   }
 
   /**
@@ -1634,84 +1694,90 @@ export class WorkerDaemon implements SolverWorkerBridge {
     const workerId = this.config.queue.workerInstanceId;
     const leaseEpoch = session.leaseEpoch;
 
-    this.scanWorkspaceLogsForLeaks(session);
-    if (session.securityAborted) return;
-
-    const currentJob = this.queueRepo.getByUuid(job.job_uuid);
-    if (!currentJob) {
-      this.activeSession = undefined;
-      return;
-    }
-
-    const currentState = currentJob.status as CanonicalState;
-
-    // Security invariant: NEVER accept completion from RUNNING/PREPARING/PAUSED!
-    if (
-      currentState !== CanonicalState.SUBMITTING &&
-      currentState !== CanonicalState.COMPLETING
-    ) {
-      const reason = `ROGUE_AUTONOMOUS_SUBMIT: agent emitted JOB_COMPLETED_SUCCESSFULLY while in state '${currentState}' without human authorization`;
-      await this.handleFatalError(currentJob, reason);
-      return;
-    }
-
-    let completingJob = currentJob;
-    if (currentState === CanonicalState.SUBMITTING) {
-      const profile = this.ensureProfileLoaded();
-      try {
-        completingJob = this.queueRepo.confirmSubmissionResult({
-          jobUuid: job.job_uuid,
-          actor: 'WORKER',
-          candidateFingerprint: computeProfileFingerprint(profile),
-          expectedWorkerId: workerId,
-          expectedLeaseEpoch: leaseEpoch,
-          notes: 'Agent confirmed external submission receipt',
-        });
-      } catch (err) {
-        if (err instanceof ConflictError || err instanceof StaleLeaseError) {
-          this.activeSession = undefined;
-          return;
-        }
-        throw err;
-      }
-    }
-
+    session.finalizing = true;
     try {
-      // Allow in-flight Solver callback acknowledgement (answerCallbackQuery) to complete before committing DONE
-      await new Promise((r) => setTimeout(r, 30));
-      const canonicalPayload: JobPostingSchema = JSON.parse(completingJob.canonical_payload_json);
-      const archiveResult = await this.archivePackager.packageAndVerifyArchive(
-        completingJob,
-        paths,
-        canonicalPayload
-      );
+      this.scanWorkspaceLogsForLeaks(session);
+      if (session.securityAborted) return;
 
-      this.workspaceManager.cleanupWorkspace(job.job_uuid);
-      this.activeSession = undefined;
-      this.triggerRemoteSyncHook('completed');
+      const currentJob = this.queueRepo.getByUuid(job.job_uuid);
+      if (!currentJob) {
+        this.activeSession = undefined;
+        return;
+      }
 
-      const targetChatId = completingJob.ticket_chat_id ?? completingJob.telegram_chat_id;
-      const targetMsgId = completingJob.ticket_message_id;
-      if (targetChatId && targetMsgId) {
-        const doneCard = formatCompletionCard(
+      const currentState = currentJob.status as CanonicalState;
+
+      // Security invariant: NEVER accept completion from RUNNING/PREPARING/PAUSED!
+      if (
+        currentState !== CanonicalState.SUBMITTING &&
+        currentState !== CanonicalState.COMPLETING
+      ) {
+        const reason = `ROGUE_AUTONOMOUS_SUBMIT: agent emitted JOB_COMPLETED_SUCCESSFULLY while in state '${currentState}' without human authorization`;
+        await this.handleFatalError(currentJob, reason);
+        return;
+      }
+
+      let completingJob = currentJob;
+      if (currentState === CanonicalState.SUBMITTING) {
+        const profile = this.ensureProfileLoaded();
+        try {
+          completingJob = this.queueRepo.confirmSubmissionResult({
+            jobUuid: job.job_uuid,
+            actor: 'WORKER',
+            candidateFingerprint: computeProfileFingerprint(profile),
+            expectedWorkerId: workerId,
+            expectedLeaseEpoch: leaseEpoch,
+            notes: 'Agent confirmed external submission receipt',
+          });
+        } catch (err) {
+          if (err instanceof ConflictError || err instanceof StaleLeaseError) {
+            this.activeSession = undefined;
+            return;
+          }
+          throw err;
+        }
+      }
+
+      try {
+        // Allow in-flight Solver callback acknowledgement (answerCallbackQuery) to complete before committing DONE
+        await new Promise((r) => setTimeout(r, 30));
+        const canonicalPayload: JobPostingSchema = JSON.parse(completingJob.canonical_payload_json);
+        const archiveResult = await this.archivePackager.packageAndVerifyArchive(
+          completingJob,
+          paths,
+          canonicalPayload
+        );
+
+        this.workspaceManager.cleanupWorkspace(job.job_uuid);
+        this.activeSession = undefined;
+        this.triggerRemoteSyncHook('completed');
+
+        const targetChatId = completingJob.ticket_chat_id ?? completingJob.telegram_chat_id;
+        const targetMsgId = completingJob.ticket_message_id;
+        if (targetChatId && targetMsgId) {
+          const doneCard = formatCompletionCard(
+            completingJob.job_uuid,
+            completingJob.company_name,
+            completingJob.role_title,
+            archiveResult.archiveFilename,
+            archiveResult.archiveSha256,
+            completingJob.short_code
+          );
+          await this.primaryBotClient.editMessageText(targetChatId, targetMsgId, doneCard).catch(() => {});
+        }
+      } catch (err: any) {
+        // Preserve workspace and stay in COMPLETING so admin can /retry_archive (TC-24)
+        this.activeSession = undefined;
+        const alert = formatArchiveRetryAlertCard(
           completingJob.job_uuid,
           completingJob.company_name,
           completingJob.role_title,
-          archiveResult.archiveFilename,
-          archiveResult.archiveSha256
+          err?.message ?? String(err)
         );
-        await this.primaryBotClient.editMessageText(targetChatId, targetMsgId, doneCard).catch(() => {});
+        await this.sendSolverCardMessage(alert.text, alert.keyboard);
       }
-    } catch (err: any) {
-      // Preserve workspace and stay in COMPLETING so admin can /retry_archive (TC-24)
-      this.activeSession = undefined;
-      const alert = formatArchiveRetryAlertCard(
-        completingJob.job_uuid,
-        completingJob.company_name,
-        completingJob.role_title,
-        err?.message ?? String(err)
-      );
-      await this.sendSolverCardMessage(alert.text, alert.keyboard);
+    } finally {
+      session.finalizing = false;
     }
   }
 

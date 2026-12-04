@@ -59,6 +59,12 @@ export function detectPromptInjectionSignals(rawText: string): string[] {
  * - Nonce authentication: Requires `[JOB_EVENT:<sessionNonce>]` prefix on every structured event line.
  * - Channel & Role guidance: Incorporates `resolveRoleOverride()` and `routeApplicationChannel()`.
  */
+export interface BuildPromptOptions {
+  shortCode?: string | null;
+  learnedAnswers?: string[];
+  priorResolveGuidance?: string[];
+}
+
 export function buildSystemPrompt(
   jobPosting: CanonicalJobPosting,
   candidateProfile: CandidateMasterProfile,
@@ -66,7 +72,8 @@ export function buildSystemPrompt(
   rawJobPostText: string,
   cdpEndpoint: string,
   agenticleafEndpoint: string,
-  sessionNonce: string = ''
+  sessionNonce: string = '',
+  options: BuildPromptOptions = {}
 ): string {
   const safeJobUuid = sanitizeHeaderField(jobPosting.job_uuid);
   const safeCompany = sanitizeHeaderField(jobPosting.company_name);
@@ -98,14 +105,32 @@ export function buildSystemPrompt(
   const routeDecision = routeApplicationChannel(jobPosting);
   const channelGuidanceBlock =
     routeDecision.route === 'MANUAL_REVIEW'
-      ? `4. CHANNEL ROUTING GATE (${routeDecision.route}): ${routeDecision.reason} Prepare the tailored resume in working/resume.pdf and write operator notes to artifacts/Remarks.md, then emit ${tokenPrefix}[[JOB_AWAITING_INPUT: Manual review required for ${routeDecision.route}]] or stop at checkpoint WITHOUT attempting autonomous form submission.`
+      ? `4. CHANNEL ROUTING GATE (${routeDecision.route}): ${routeDecision.reason} Inspect target (${safeTargetUrl}) via CDP if accessible to verify whether fields can be staged without login/captcha. Prepare the tailored resume in working/resume.pdf and write operator notes to artifacts/Remarks.md, then emit ${tokenPrefix}[[JOB_AWAITING_INPUT: Manual review required for ${routeDecision.route} (${safeTargetUrl}) — specify exact blocker or missing inputs]] or stop at checkpoint WITHOUT attempting autonomous final submission.`
       : `4. CHANNEL ROUTING (${routeDecision.route}): ${routeDecision.reason}`;
 
-  const titleShortId = safeJobUuid ? safeJobUuid.slice(0, 8) : 'UNKNOWN';
+  const titleShortId = options.shortCode
+    ? `#${sanitizeHeaderField(options.shortCode)}`
+    : `#JOB-${safeJobUuid ? safeJobUuid.slice(0, 8) : 'UNKNOWN'}`;
   const titleCompany = safeCompany || 'Unknown';
   const titleRole = safeRole || 'Application';
 
-  return `# #JOB-${titleShortId} | ${titleCompany} — ${titleRole}
+  const learnedList = (options.learnedAnswers ?? [])
+    .map((x) => sanitizeHeaderField(x))
+    .filter(Boolean);
+  const learnedAnswersBlock =
+    learnedList.length > 0
+      ? `\n## 3c. Verified Operator Learned Answers (Reuse When Applicable)\n${learnedList.map((a, idx) => `${idx + 1}. ${a}`).join('\n')}\n`
+      : '';
+
+  const priorGuidanceList = (options.priorResolveGuidance ?? [])
+    .map((x) => sanitizeHeaderField(x))
+    .filter(Boolean);
+  const priorGuidanceBlock =
+    priorGuidanceList.length > 0
+      ? `\n## 4b. Previously Supplied /resolve Guidance for This Job\nApply all guidance below automatically:\n${priorGuidanceList.map((g, idx) => `${idx + 1}. ${g}`).join('\n')}\n`
+      : '';
+
+  return `# ${titleShortId} | ${titleCompany} — ${titleRole}
 
 ## AGY EXECUTION DIRECTIVE: AUTOMATED JOB APPLICATION
 
@@ -139,10 +164,10 @@ ${channelGuidanceBlock}
 <verified_candidate_profile>
 ${JSON.stringify(candidateProfile, null, 2)}
 </verified_candidate_profile>
-${roleOverrideBlock}
+${roleOverrideBlock}${learnedAnswersBlock}
 ## 4. Candidate Special Instructions for This Application
 ${safeCustomNotes}
-${injectionAlertBlock}
+${priorGuidanceBlock}${injectionAlertBlock}
 ## 5. Untrusted Job Description Data Container
 <untrusted_job_description>
 <![CDATA[

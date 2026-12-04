@@ -5,6 +5,8 @@ import type { TelemetryConfig } from '../../config/types.ts';
 export interface SystemTelemetryMetrics {
   freeRamMb: number;
   totalRamMb: number;
+  freeSwapMb?: number;
+  totalSwapMb?: number;
   cpuLoadAvg1m: number;
   workerRssMb: number;
   temperatureCelsius: number | 'unsupported';
@@ -15,6 +17,12 @@ export interface SystemTelemetryMetrics {
   diskTotalMb: number;
   healthy: boolean;
   warnings: string[];
+}
+
+export interface LinuxMemAndSwapMb {
+  memAvailableMb: number | null;
+  swapFreeMb: number | null;
+  swapTotalMb: number | null;
 }
 
 /**
@@ -29,19 +37,45 @@ export function parseLinuxMemAvailableMb(meminfoContent: string): number | null 
   return Math.round(kb / 1024);
 }
 
-function getAvailableRamMb(totalRamMb: number): number {
+/**
+ * Parses `MemAvailable`, `SwapFree`, and `SwapTotal` (in MiB) from Linux `/proc/meminfo` text.
+ */
+export function parseLinuxMemAndSwapMb(meminfoContent: string): LinuxMemAndSwapMb {
+  const parseField = (field: string): number | null => {
+    const match = meminfoContent.match(new RegExp(`^${field}:\\s+(\\d+)\\s+kB\\b`, 'm'));
+    if (!match) return null;
+    const kb = Number.parseInt(match[1], 10);
+    if (!Number.isSafeInteger(kb) || kb < 0) return null;
+    return Math.round(kb / 1024);
+  };
+  return {
+    memAvailableMb: parseField('MemAvailable'),
+    swapFreeMb: parseField('SwapFree'),
+    swapTotalMb: parseField('SwapTotal'),
+  };
+}
+
+function getLinuxMemoryMetrics(totalRamMb: number): {
+  freeRamMb: number;
+  freeSwapMb?: number;
+  totalSwapMb?: number;
+} {
   if (process.platform === 'linux') {
     try {
       const meminfo = fs.readFileSync('/proc/meminfo', 'utf8');
-      const availMb = parseLinuxMemAvailableMb(meminfo);
-      if (availMb !== null) {
-        return Math.min(availMb, totalRamMb);
+      const parsed = parseLinuxMemAndSwapMb(meminfo);
+      if (parsed.memAvailableMb !== null) {
+        return {
+          freeRamMb: Math.min(parsed.memAvailableMb, totalRamMb),
+          freeSwapMb: parsed.swapFreeMb ?? undefined,
+          totalSwapMb: parsed.swapTotalMb ?? undefined,
+        };
       }
     } catch {
       // Fall back to os.freemem() when /proc/meminfo is unavailable
     }
   }
-  return Math.round(os.freemem() / (1024 * 1024));
+  return { freeRamMb: Math.round(os.freemem() / (1024 * 1024)) };
 }
 
 export class ResourceTelemetryProvider {
@@ -56,8 +90,9 @@ export class ResourceTelemetryProvider {
 
   async getMetrics(): Promise<SystemTelemetryMetrics> {
     const totalRamMb = Math.round(os.totalmem() / (1024 * 1024));
-    // Use Linux MemAvailable (free + reclaimable page cache) rather than raw MemFree (os.freemem())
-    const freeRamMb = getAvailableRamMb(totalRamMb);
+    // Use Linux MemAvailable (free + reclaimable page cache) and read SwapFree/SwapTotal when present
+    const memMetrics = getLinuxMemoryMetrics(totalRamMb);
+    const freeRamMb = memMetrics.freeRamMb;
     const loadAvg = os.loadavg();
     const cpuLoadAvg1m = loadAvg.length > 0 ? loadAvg[0] : 0;
     const memoryUsage = process.memoryUsage();
@@ -119,6 +154,8 @@ export class ResourceTelemetryProvider {
     return {
       freeRamMb,
       totalRamMb,
+      freeSwapMb: memMetrics.freeSwapMb,
+      totalSwapMb: memMetrics.totalSwapMb,
       cpuLoadAvg1m,
       workerRssMb,
       temperatureCelsius,

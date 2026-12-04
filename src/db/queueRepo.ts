@@ -87,6 +87,7 @@ export interface EnqueueJobParams {
 export interface QueueJobRecord {
   queue_id: number;
   job_uuid: string;
+  short_code: string | null;
   created_at: string;
   created_at_ms: number;
   updated_at: string;
@@ -326,6 +327,7 @@ function isUniqueConstraintError(err: unknown): boolean {
 function mapJobRow(row: Record<string, unknown>): QueueJobRecord {
   return {
     ...(row as unknown as QueueJobRecord),
+    short_code: typeof row.short_code === 'string' && row.short_code.trim() ? row.short_code.trim() : null,
     created_at_ms: Number(row.created_at_ms ?? 0),
     force_reapply: Boolean(row.force_reapply),
     lease_epoch: Number(row.lease_epoch ?? 0),
@@ -601,6 +603,18 @@ export class QueueRepository {
         'lease_expires_at = NULL',
         'worker_pid = NULL'
       );
+    } else if (
+      (job.status === CanonicalState.AWAITING_INPUT ||
+        job.status === CanonicalState.PAUSED_WAITING_VERIFICATION) &&
+      (toStatus === CanonicalState.RUNNING ||
+        toStatus === CanonicalState.PREPARING ||
+        toStatus === CanonicalState.SUBMITTING)
+    ) {
+      // Refresh worker lease window when resuming from human-wait so reclaimStaleLeases never kills a resumed turn
+      setClauses.push(
+        "lease_expires_at = CASE WHEN leased_by_worker IS NOT NULL THEN datetime('now', '+900 seconds') ELSE lease_expires_at END",
+        'heartbeat_at = CURRENT_TIMESTAMP'
+      );
     }
 
     const whereClauses: string[] = ['job_uuid = ?', 'status = ?'];
@@ -771,20 +785,23 @@ export class QueueRepository {
         }
       }
 
+      const shortCode = this._allocateNextShortCodeInTx();
+
       try {
         this.db
           .prepare(`
             INSERT INTO queue_jobs (
-              job_uuid, created_at_ms, telegram_chat_id, telegram_message_id, telegram_user_id,
+              job_uuid, short_code, created_at_ms, telegram_chat_id, telegram_message_id, telegram_user_id,
               telegram_username, ticket_chat_id, ticket_message_id, raw_job_post_text,
               reply_trigger_text, forward_origin_json, user_instructions_json,
               staged_attachment_path, staged_attachment_type, dedup_hash, force_reapply,
               company_name, role_title, location, application_url, channel_type,
               canonical_payload_json, status, max_retries
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?)
           `)
           .run(
             params.jobUuid,
+            shortCode,
             createdAtMs,
             params.telegramChatId,
             params.telegramMessageId,
@@ -1671,8 +1688,116 @@ export class QueueRepository {
     return this._getByUuidInTx(jobUuid);
   }
 
+  private _allocateNextShortCodeInTx(): string {
+    const seqRow = this.db
+      .prepare("SELECT value FROM system_metadata WHERE key = 'job_short_code_seq'")
+      .get() as { value: string } | undefined;
+
+    let current = seqRow ? Number.parseInt(seqRow.value, 10) : 1;
+    if (!Number.isInteger(current) || current < 1 || current > 99) {
+      current = 1;
+    }
+
+    // Skip any code currently held by an active (non-terminal) job when wrapping
+    let candidate = current;
+    for (let probe = 0; probe < 99; probe++) {
+      const code = String(candidate).padStart(2, '0');
+      const activeClash = this.db
+        .prepare(
+          "SELECT 1 FROM queue_jobs WHERE short_code = ? AND status NOT IN ('DONE', 'ABORTED', 'REJECTED') LIMIT 1"
+        )
+        .get(code);
+      if (!activeClash) {
+        const nextSeq = (candidate % 99) + 1;
+        this.db
+          .prepare(
+            `INSERT INTO system_metadata (key, value, updated_at)
+             VALUES ('job_short_code_seq', ?, CURRENT_TIMESTAMP)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP`
+          )
+          .run(String(nextSeq));
+        return code;
+      }
+      candidate = (candidate % 99) + 1;
+    }
+
+    const fallbackCode = String(current).padStart(2, '0');
+    const nextSeq = (current % 99) + 1;
+    this.db
+      .prepare(
+        `INSERT INTO system_metadata (key, value, updated_at)
+         VALUES ('job_short_code_seq', ?, CURRENT_TIMESTAMP)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP`
+      )
+      .run(String(nextSeq));
+    return fallbackCode;
+  }
+
+  /**
+   * Resets the sequential 2-digit job code generator back to 01 (or `startAt`).
+   */
+  resetShortCodeSequence(startAt: number = 1): number {
+    const cleanStart = Number.isInteger(startAt) && startAt >= 1 && startAt <= 99 ? startAt : 1;
+    return this.withImmediateTx(() => {
+      this.db
+        .prepare(
+          `INSERT INTO system_metadata (key, value, updated_at)
+           VALUES ('job_short_code_seq', ?, CURRENT_TIMESTAMP)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP`
+        )
+        .run(String(cleanStart));
+      return cleanStart;
+    });
+  }
+
+  /**
+   * Returns all prior /resolve guidance notes issued by admins for a job (in chronological order),
+   * surviving retries even if `resolution_notes` is later overwritten by an error reason.
+   */
+  getResolveGuidanceHistory(jobUuid: string): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT event_data_json FROM audit_events
+         WHERE job_uuid = ? AND triggered_by = 'ADMIN' AND to_state = 'RUNNING'
+         ORDER BY event_id ASC`
+      )
+      .all(jobUuid) as Array<{ event_data_json: string | null }>;
+
+    const guidanceList: string[] = [];
+    for (const row of rows) {
+      if (!row.event_data_json) continue;
+      try {
+        const data = JSON.parse(row.event_data_json) as Record<string, unknown>;
+        if (data.command === '/resolve' && typeof data.notes === 'string' && data.notes.trim()) {
+          guidanceList.push(data.notes.trim());
+        }
+      } catch {
+        // ignore malformed audit JSON
+      }
+    }
+    return guidanceList;
+  }
+
   getByShortUuid(shortPrefix: string): QueueJobRecord | null {
-    const clean = shortPrefix.replace(/^#?JOB-/i, '').trim();
+    const trimmed = shortPrefix.trim();
+    if (!trimmed) return null;
+
+    // 1-2 digit short code lookup (#01, 01, 1) — only when not explicitly prefixed with #JOB-
+    const shortCodeMatch = !/^#?JOB-/i.test(trimmed) ? trimmed.match(/^#?(\d{1,2})$/) : null;
+    if (shortCodeMatch) {
+      const code = shortCodeMatch[1].padStart(2, '0');
+      const row = this.db
+        .prepare(
+          `SELECT * FROM queue_jobs
+           WHERE short_code = ?
+           ORDER BY CASE WHEN status IN ('DONE', 'ABORTED', 'REJECTED') THEN 1 ELSE 0 END ASC, queue_id DESC
+           LIMIT 1`
+        )
+        .get(code) as Record<string, unknown> | undefined;
+      if (row) return mapJobRow(row);
+    }
+
+    const clean = trimmed.replace(/^#?JOB-/i, '').trim();
     if (!clean) return null;
 
     const exact = this._getByUuidInTx(clean);

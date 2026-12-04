@@ -57,6 +57,7 @@ export interface TelemetryConfig {
   endpointUrl?: string | null;
   minFreeRamMb: number;
   maxWorkerRssMb: number;
+  rssWatchdogGraceSec?: number;
   maxSocTempCelsius: number;
   sensorsSupported: boolean;
 }
