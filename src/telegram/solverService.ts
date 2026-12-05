@@ -1040,7 +1040,7 @@ export class SolverService {
 
     await this.sendMessageWithReplyFallback(
       chatId,
-      `✅ <b>Submission Confirmed:</b> <code>#JOB-${escapeHtml(updated.job_uuid.slice(0, 8))}</code> transitioned to <code>COMPLETING</code> and recorded in submission ledger.`,
+      `✅ <b>Submission Confirmed:</b> <code>#JOB-${escapeHtml(updated.job_uuid.slice(0, 8))}</code> recorded in submission ledger (<code>COMPLETING</code>). Archiving and finalizing to <code>DONE</code>...`,
       replyToMessageId
     );
     return { handled: true, command: '/confirm_submitted', jobUuid: updated.job_uuid, success: true };
@@ -1194,9 +1194,13 @@ export class SolverService {
       targetJob.status !== CanonicalState.PAUSED_WAITING_VERIFICATION &&
       targetJob.status !== CanonicalState.AWAITING_INPUT
     ) {
+      const hint =
+        targetJob.status === CanonicalState.COMPLETING
+          ? ' Use <code>/retry_archive</code> if archival failed.'
+          : '';
       await this.sendMessageWithReplyFallback(
         chatId,
-        `⚠️ Job is in state <code>${escapeHtml(targetJob.status)}</code>; <code>/resolve</code> is valid only in <code>PAUSED_WAITING_VERIFICATION</code> or <code>AWAITING_INPUT</code>.`,
+        `⚠️ Job is in state <code>${escapeHtml(targetJob.status)}</code>; <code>/resolve</code> is valid only in <code>PAUSED_WAITING_VERIFICATION</code> or <code>AWAITING_INPUT</code>.${hint}`,
         replyToMessageId
       );
       return {

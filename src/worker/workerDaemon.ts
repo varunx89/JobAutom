@@ -151,6 +151,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
   private checkpointTokens: Map<string, CheckpointTokenEntry> = new Map();
   private bootAnnouncedJobs: Set<string> = new Set();
   private uncertainRemindersSentAt: Map<string, number> = new Map();
+  private archiveRetryAlertedJobs: Set<string> = new Set();
 
   constructor(
     db: DatabaseSync,
@@ -284,20 +285,63 @@ export class WorkerDaemon implements SolverWorkerBridge {
 
     for (const job of recovery.resumableCompleting) {
       const paths = this.workspaceManager.getWorkspacePaths(job.job_uuid);
-      if (!fs.existsSync(paths.workspaceDir)) continue;
-      try {
-        const canonicalPayload: JobPostingSchema = JSON.parse(job.canonical_payload_json);
-        await this.archivePackager.packageAndVerifyArchive(job, paths, canonicalPayload);
-        this.workspaceManager.cleanupWorkspace(job.job_uuid);
-      } catch (err: any) {
+      await this.finalizeCompletingJob(job, paths, { notifySolverOnDone: true });
+    }
+  }
+
+  private async finalizeCompletingJob(
+    completingJob: QueueJobRecord,
+    paths: WorkspacePaths,
+    options?: { notifySolverOnDone?: boolean }
+  ): Promise<boolean> {
+    try {
+      const canonicalPayload: JobPostingSchema = JSON.parse(completingJob.canonical_payload_json);
+      const archiveResult = await this.archivePackager.packageAndVerifyArchive(
+        completingJob,
+        paths,
+        canonicalPayload
+      );
+
+      this.workspaceManager.cleanupWorkspace(completingJob.job_uuid);
+      this.archiveRetryAlertedJobs.delete(completingJob.job_uuid);
+      this.triggerRemoteSyncHook('completed');
+
+      const targetChatId = completingJob.ticket_chat_id ?? completingJob.telegram_chat_id;
+      const targetMsgId = completingJob.ticket_message_id;
+      if (targetChatId && targetMsgId) {
+        const doneCard = formatCompletionCard(
+          completingJob.job_uuid,
+          completingJob.company_name,
+          completingJob.role_title,
+          archiveResult.archiveFilename,
+          archiveResult.archiveSha256,
+          completingJob.short_code
+        );
+        await this.primaryBotClient.editMessageText(targetChatId, targetMsgId, doneCard).catch(() => {});
+      }
+
+      if (options?.notifySolverOnDone) {
+        const tag = completingJob.short_code
+          ? `<code>#${escapeHtml(completingJob.short_code)}</code> (<code>#JOB-${escapeHtml(completingJob.job_uuid.slice(0, 8))}</code>)`
+          : `<code>#JOB-${escapeHtml(completingJob.job_uuid.slice(0, 8))}</code>`;
+        await this.sendSolverMessage(
+          `✅ <b>Application Finalized:</b> ${tag} (${escapeHtml(scrubCardSecrets(completingJob.company_name))}) archived to <code>${escapeHtml(archiveResult.archiveFilename)}</code> and marked <code>DONE</code>.`
+        );
+      }
+
+      return true;
+    } catch (err: any) {
+      if (!this.archiveRetryAlertedJobs.has(completingJob.job_uuid)) {
+        this.archiveRetryAlertedJobs.add(completingJob.job_uuid);
         const alert = formatArchiveRetryAlertCard(
-          job.job_uuid,
-          job.company_name,
-          job.role_title,
+          completingJob.job_uuid,
+          completingJob.company_name,
+          completingJob.role_title,
           err?.message ?? String(err)
         );
         await this.sendSolverCardMessage(alert.text, alert.keyboard);
       }
+      return false;
     }
   }
 
@@ -436,6 +480,16 @@ export class WorkerDaemon implements SolverWorkerBridge {
       // Monitor active session if one exists
       if (this.activeSession) {
         await this.monitorActiveSession();
+        return;
+      }
+
+      // Auto-finalize any job in COMPLETING (e.g. after /confirm_submitted on SUBMISSION_UNCERTAIN)
+      const completingRow = this.db
+        .prepare("SELECT * FROM queue_jobs WHERE status = 'COMPLETING' ORDER BY queue_id ASC LIMIT 1")
+        .get() as QueueJobRecord | undefined;
+      if (completingRow && !this.archiveRetryAlertedJobs.has(completingRow.job_uuid)) {
+        const paths = this.workspaceManager.getWorkspacePaths(completingRow.job_uuid);
+        await this.finalizeCompletingJob(completingRow, paths, { notifySolverOnDone: true });
         return;
       }
 
@@ -1738,44 +1792,10 @@ export class WorkerDaemon implements SolverWorkerBridge {
         }
       }
 
-      try {
-        // Allow in-flight Solver callback acknowledgement (answerCallbackQuery) to complete before committing DONE
-        await new Promise((r) => setTimeout(r, 30));
-        const canonicalPayload: JobPostingSchema = JSON.parse(completingJob.canonical_payload_json);
-        const archiveResult = await this.archivePackager.packageAndVerifyArchive(
-          completingJob,
-          paths,
-          canonicalPayload
-        );
-
-        this.workspaceManager.cleanupWorkspace(job.job_uuid);
-        this.activeSession = undefined;
-        this.triggerRemoteSyncHook('completed');
-
-        const targetChatId = completingJob.ticket_chat_id ?? completingJob.telegram_chat_id;
-        const targetMsgId = completingJob.ticket_message_id;
-        if (targetChatId && targetMsgId) {
-          const doneCard = formatCompletionCard(
-            completingJob.job_uuid,
-            completingJob.company_name,
-            completingJob.role_title,
-            archiveResult.archiveFilename,
-            archiveResult.archiveSha256,
-            completingJob.short_code
-          );
-          await this.primaryBotClient.editMessageText(targetChatId, targetMsgId, doneCard).catch(() => {});
-        }
-      } catch (err: any) {
-        // Preserve workspace and stay in COMPLETING so admin can /retry_archive (TC-24)
-        this.activeSession = undefined;
-        const alert = formatArchiveRetryAlertCard(
-          completingJob.job_uuid,
-          completingJob.company_name,
-          completingJob.role_title,
-          err?.message ?? String(err)
-        );
-        await this.sendSolverCardMessage(alert.text, alert.keyboard);
-      }
+      // Allow in-flight Solver callback acknowledgement (answerCallbackQuery) to complete before committing DONE
+      await new Promise((r) => setTimeout(r, 30));
+      await this.finalizeCompletingJob(completingJob, paths);
+      this.activeSession = undefined;
     } finally {
       session.finalizing = false;
     }

@@ -268,3 +268,92 @@ test('WorkerDaemon: Session Timeout Watchdog Schedules QUEUED Retry (Never Stran
   new WorkspaceManager(tmpWorkspace).cleanupWorkspace('uuid-hang');
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 });
+
+test('WorkerDaemon: Auto-finalizes COMPLETING job after /confirm_submitted to DONE and cleans workspace', async () => {
+  const db = new DatabaseSync(':memory:');
+  runMigrations(db);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'jobautom-completing-test-'));
+  const tmpWorkspace = path.join(tmpRoot, 'workspaces');
+  const tmpArchive = path.join(tmpRoot, 'archives');
+  const tmpConfig = path.join(tmpRoot, 'config');
+  fs.mkdirSync(tmpArchive, { recursive: true });
+  writeTempCandidateProfile(tmpConfig);
+
+  const config = loadConfig({
+    paths: {
+      workspaceRoot: tmpWorkspace,
+      archiveDir: tmpArchive,
+      configDir: tmpConfig,
+    } as any,
+    agy: {
+      launchAdapter: 'fake',
+      strictSubmissionBoundary: false,
+    } as any,
+    telemetry: {
+      provider: 'disabled',
+    } as any,
+  });
+
+  const repo = new QueueRepository(db);
+  const fakeCli = new FakeAgyAdapter();
+  const bot = createNoopBotClient();
+  const worker = new WorkerDaemon(db, config, fakeCli, bot, bot);
+
+  repo.enqueue({
+    jobUuid: 'uuid-comp-1',
+    telegramChatId: -1001,
+    telegramMessageId: 201,
+    telegramUserId: 501,
+    dedupHash: 'hash-comp-1',
+    companyName: 'Supabase',
+    roleTitle: 'Software Engineer',
+    channelType: 'ASHBY',
+    canonicalPayloadJson: JSON.stringify({
+      job_uuid: 'uuid-comp-1',
+      company_name: 'Supabase',
+      role_title: 'Software Engineer',
+      channel_type: 'ASHBY',
+      application_target: { web_url: 'https://jobs.ashbyhq.com/supabase/1' },
+      provenance: { telegram_chat_id: -1001, telegram_message_id: 201, captured_at: new Date().toISOString() },
+    }),
+  });
+
+  repo.dequeueNext('worker-1', 300);
+  repo.transition('uuid-comp-1', CanonicalState.RUNNING, 'WORKER', null);
+  repo.transition('uuid-comp-1', CanonicalState.PAUSED_WAITING_VERIFICATION, 'WORKER', null, {
+    checkpointId: 'cp-comp-1',
+    approvalNonceHash: 'nonce-hash-1',
+    approvalExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+  });
+  repo.transition('uuid-comp-1', CanonicalState.SUBMITTING, 'ADMIN', 501);
+  repo.markSubmissionUncertain({
+    jobUuid: 'uuid-comp-1',
+    actor: 'SYSTEM',
+    reason: 'Submit timeout exceeded (122s > 120s)',
+  });
+  repo.resolveUncertainOutcome({
+    jobUuid: 'uuid-comp-1',
+    outcome: 'confirmed_submitted',
+    adminId: 501,
+    adminUsername: 'admin',
+    candidateFingerprint: 'fp-1',
+  });
+
+  const wm = new WorkspaceManager(tmpWorkspace);
+  const wsPaths = wm.getWorkspacePaths('uuid-comp-1');
+  fs.mkdirSync(wsPaths.artifactsDir, { recursive: true });
+  fs.writeFileSync(wsPaths.submissionReceiptPath, Buffer.from('fake-png-receipt'));
+
+  assert.equal(repo.getByUuid('uuid-comp-1')?.status, CanonicalState.COMPLETING);
+
+  await worker.step();
+
+  const finalJob = repo.getByUuid('uuid-comp-1');
+  assert.equal(finalJob?.status, CanonicalState.DONE);
+  assert.ok(finalJob?.archive_path && fs.existsSync(finalJob.archive_path));
+  assert.equal(fs.existsSync(wsPaths.workspaceDir), false);
+
+  await worker.stop();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+});
