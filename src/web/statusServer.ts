@@ -10,6 +10,12 @@ import { QueueRepository, type QueueJobRecord } from '../db/queueRepo.ts';
 import { loadCandidateProfile } from '../domain/candidate.ts';
 import { loadLearnedAnswers } from '../domain/learnedAnswers.ts';
 import { maskPiiValue, scrubCardSecrets } from '../telegram/cards.ts';
+import {
+  listRecentArchivedJobs,
+  parseArchiveScope,
+  parseArchiveWindow,
+  peekJobArchiveEntry,
+} from './archivePeek.ts';
 import { renderStatusDashboardHtml } from './statusHtml.ts';
 
 function buildAllowedNetworkBlockList(): net.BlockList {
@@ -289,7 +295,7 @@ export async function startStatusServer(
         'X-Content-Type-Options': 'nosniff',
         'X-Frame-Options': 'DENY',
         'Content-Security-Policy':
-          "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'",
+          "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; frame-src 'self'; object-src 'self'; base-uri 'none'; frame-ancestors 'none'",
       });
       res.end(req.method === 'HEAD' ? undefined : html);
       return;
@@ -331,6 +337,47 @@ export async function startStatusServer(
         priorResolveGuidance: repo.getResolveGuidanceHistory(job.job_uuid).map(scrubCardSecrets),
         events,
       });
+      return;
+    }
+
+    if (pathname === '/api/archives') {
+      const windowParam = parseArchiveWindow(reqUrl.searchParams.get('window'));
+      const scopeParam = parseArchiveScope(reqUrl.searchParams.get('scope'));
+      const archiveListing = await listRecentArchivedJobs(db, config.paths.archiveDir, {
+        window: windowParam,
+        scope: scopeParam,
+      });
+      sendJson(res, 200, archiveListing);
+      return;
+    }
+
+    if (pathname.startsWith('/api/archives/') && pathname.endsWith('/entry')) {
+      const middle = pathname.slice('/api/archives/'.length, pathname.length - '/entry'.length);
+      const jobId = decodeURIComponent(middle).trim();
+      const entryPath = reqUrl.searchParams.get('path')?.trim() || '';
+      if (!jobId || !entryPath) {
+        sendJson(res, 400, { error: 'Missing job ID or archive entry path' });
+        return;
+      }
+
+      const peekRes = await peekJobArchiveEntry(db, config.paths.archiveDir, jobId, entryPath);
+      if (peekRes.status !== 200) {
+        sendJson(res, peekRes.status, { error: peekRes.error });
+        return;
+      }
+
+      res.writeHead(200, {
+        'Content-Type': peekRes.payload.mimeType,
+        'Content-Length': String(peekRes.payload.body.length),
+        'Content-Disposition': 'inline',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'SAMEORIGIN',
+        'Content-Security-Policy': "frame-ancestors 'self'",
+        'X-Archive-Entry-Truncated': peekRes.payload.truncated ? '1' : '0',
+        'X-Archive-Entry-Size': String(peekRes.payload.uncompressedSize),
+      });
+      res.end(req.method === 'HEAD' ? undefined : peekRes.payload.body);
       return;
     }
 

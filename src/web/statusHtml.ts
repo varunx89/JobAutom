@@ -455,6 +455,276 @@ export function renderStatusDashboardHtml(): string {
 
     .muted { color: var(--muted); }
     .hidden { display: none !important; }
+
+    /* Top View Switcher */
+    .nav-tabs {
+      display: inline-flex;
+      gap: 4px;
+      padding: 2px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      margin-left: 4px;
+    }
+
+    .nav-tab {
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      font-family: var(--sans);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 4px 10px;
+      border-radius: 5px;
+      cursor: pointer;
+    }
+
+    .nav-tab:hover { color: var(--text); }
+    .nav-tab.active {
+      background: var(--surface-2);
+      color: var(--text);
+      box-shadow: inset 0 0 0 1px var(--border-strong);
+    }
+
+    /* Archives View */
+    .archive-controls {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .tab-group {
+      display: inline-flex;
+      gap: 3px;
+      padding: 2px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+    }
+
+    .archive-layout {
+      display: grid;
+      grid-template-columns: 350px minmax(0, 1fr);
+      gap: 14px;
+      align-items: start;
+    }
+
+    @media (max-width: 900px) {
+      .archive-layout { grid-template-columns: 1fr; }
+    }
+
+    .archive-job-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .archive-job-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+
+    .archive-job-card.selected {
+      border-color: var(--border-strong);
+    }
+
+    .archive-job-head {
+      width: 100%;
+      background: transparent;
+      border: none;
+      color: inherit;
+      text-align: left;
+      padding: 12px 14px;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-family: var(--sans);
+    }
+
+    .archive-job-head:hover {
+      background: var(--surface-2);
+    }
+
+    .archive-job-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .archive-job-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+
+    .archive-entries {
+      border-top: 1px solid var(--border);
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      background: rgba(11, 13, 16, 0.35);
+    }
+
+    .archive-group-label {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--dim);
+      padding: 6px 8px 3px;
+    }
+
+    .archive-entry-btn {
+      width: 100%;
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: 5px;
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 6px 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      cursor: pointer;
+      text-align: left;
+    }
+
+    .archive-entry-btn:hover {
+      background: var(--surface-2);
+      color: var(--text);
+    }
+
+    .archive-entry-btn.active {
+      background: var(--surface-2);
+      border-color: var(--border-strong);
+      color: var(--text);
+    }
+
+    .archive-entry-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .peek-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      min-height: 460px;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .peek-head {
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: var(--surface-2);
+    }
+
+    .peek-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 13px;
+      font-weight: 600;
+    }
+
+    .peek-tools {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .peek-search {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 4px 9px;
+      border-radius: 5px;
+      width: 180px;
+    }
+
+    .peek-search:focus {
+      outline: none;
+      border-color: var(--border-strong);
+    }
+
+    .peek-body {
+      padding: 16px;
+      flex: 1;
+      overflow: auto;
+    }
+
+    .peek-pre {
+      margin: 0;
+      font-family: var(--mono);
+      font-size: 12px;
+      line-height: 1.55;
+      color: var(--text);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .peek-img-wrap {
+      display: flex;
+      justify-content: center;
+      background: #07090c;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px;
+    }
+
+    .peek-img {
+      max-width: 100%;
+      max-height: 760px;
+      height: auto;
+      border-radius: 4px;
+      cursor: zoom-in;
+    }
+
+    .peek-img.zoomed {
+      max-height: none;
+      cursor: zoom-out;
+    }
+
+    .peek-pdf {
+      width: 100%;
+      height: 760px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: #0d1015;
+    }
+
+    .peek-notice {
+      margin-bottom: 10px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      color: var(--amber);
+      background: var(--amber-bg);
+      border: 1px solid rgba(251, 191, 36, 0.24);
+    }
   </style>
 </head>
 <body>
@@ -463,6 +733,10 @@ export function renderStatusDashboardHtml(): string {
       <div class="brand">
         <span class="brand-title">JobAutom</span>
         <span id="engine-pill" class="pill tone-idle"><span class="dot"></span>LOADING</span>
+        <div class="nav-tabs" id="view-tabs">
+          <button class="nav-tab active" data-view="overview" type="button">Overview</button>
+          <button class="nav-tab" data-view="archives" type="button">Archives</button>
+        </div>
         <span id="host-meta" class="host-meta">—</span>
       </div>
       <div class="controls">
@@ -472,6 +746,7 @@ export function renderStatusDashboardHtml(): string {
       </div>
     </header>
 
+    <div id="overview-view">
     <section class="grid-4">
       <div class="card">
         <div class="metric-label">Queue &amp; Throughput</div>
@@ -551,7 +826,10 @@ export function renderStatusDashboardHtml(): string {
           <span id="detail-title">—</span>
           <span id="detail-status" class="pill tone-idle">—</span>
         </div>
-        <button id="close-detail" class="btn" type="button">Close</button>
+        <div class="controls">
+          <button id="detail-peek-archive" class="btn hidden" type="button">Peek Archive</button>
+          <button id="close-detail" class="btn" type="button">Close</button>
+        </div>
       </div>
       <div class="active-grid">
         <div><div class="kv-label">UUID</div><div id="detail-uuid" class="kv-val">—</div></div>
@@ -579,15 +857,67 @@ export function renderStatusDashboardHtml(): string {
         </ul>
       </div>
     </section>
+    </div>
+
+    <div id="archives-view" class="hidden">
+      <div class="section-head">
+        <div>
+          <div class="section-title">Archived Files</div>
+          <div id="archive-summary" class="host-meta">Select a job archive to peek inside ZIP entries inline.</div>
+        </div>
+        <div class="archive-controls">
+          <div class="tab-group" id="archive-scope-tabs" aria-label="Archive status filter">
+            <button class="tab active" data-scope="done" type="button">Done</button>
+            <button class="tab" data-scope="aborted" type="button">Aborted</button>
+            <button class="tab" data-scope="all" type="button">All</button>
+          </div>
+          <div class="tab-group" id="archive-window-tabs" aria-label="Archive time window">
+            <button class="tab active" data-window="24h" type="button">24h</button>
+            <button class="tab" data-window="5d" type="button">5d</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="archive-layout">
+        <div id="archive-job-list" class="archive-job-list">
+          <div class="card muted">Loading recent archives…</div>
+        </div>
+
+        <div class="peek-card">
+          <div class="peek-head">
+            <div class="peek-title">
+              <span id="peek-job-badge" class="code-badge hidden">#00</span>
+              <span id="peek-entry-title" class="muted">Select a file from a job archive</span>
+            </div>
+            <div class="peek-tools">
+              <input id="peek-filter-input" class="peek-search hidden" type="search" placeholder="Filter lines…" />
+              <span id="peek-entry-meta" class="mono-dim">—</span>
+            </div>
+          </div>
+          <div id="peek-body" class="peek-body">
+            <div class="muted">Choose a job and click any file on the left to inspect JD, screenshots, PDF resume, JSON metadata, or scrubbed logs directly from the ZIP.</div>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 
   <script>
     const state = {
+      view: 'overview',
       data: null,
       filter: 'all',
       polling: true,
       selectedId: null,
       timer: null,
+      archiveScope: 'done',
+      archiveWindow: '24h',
+      archivesData: null,
+      selectedArchiveJobUuid: null,
+      selectedArchiveEntryPath: null,
+      peekRawText: null,
+      peekEntryKind: null,
+      peekTruncated: false,
     };
 
     const ATTENTION_STATES = new Set([
@@ -640,6 +970,282 @@ export function renderStatusDashboardHtml(): string {
       if (h > 0) return h + 'h ' + m + 'm';
       if (m > 0) return m + 'm ' + s + 's';
       return s + 's';
+    }
+
+    function formatBytes(bytes) {
+      if (!Number.isFinite(bytes) || bytes < 0) return '—';
+      if (bytes < 1024) return bytes + ' B';
+      if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+      return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+    }
+
+    function pickPreferredEntry(entries) {
+      if (!entries || entries.length === 0) return null;
+      const preferred = [
+        'screenshots/02_post_submission_receipt.png',
+        'screenshots/01_pre_submission_fullpage.png',
+        'JD.md',
+        'abort_reason.json',
+        'resume.pdf',
+      ];
+      for (const target of preferred) {
+        const match = entries.find((e) => e.displayPath === target);
+        if (match) return match;
+      }
+      return entries[0];
+    }
+
+    function setActiveView(view, options = {}) {
+      state.view = view === 'archives' ? 'archives' : 'overview';
+      document.getElementById('overview-view').classList.toggle('hidden', state.view !== 'overview');
+      document.getElementById('archives-view').classList.toggle('hidden', state.view !== 'archives');
+      for (const btn of document.querySelectorAll('#view-tabs .nav-tab')) {
+        btn.classList.toggle('active', btn.dataset.view === state.view);
+      }
+      if (options.updateHash !== false) {
+        const nextHash = state.view === 'archives' ? '#archives' : '#overview';
+        if (window.location.hash !== nextHash) {
+          history.replaceState(null, '', nextHash);
+        }
+      }
+      if (state.view === 'archives') {
+        refreshArchives({ preserveSelection: Boolean(options.preserveSelection) });
+      }
+    }
+
+    function renderArchiveList() {
+      const listEl = document.getElementById('archive-job-list');
+      const summaryEl = document.getElementById('archive-summary');
+      const data = state.archivesData;
+
+      if (!data) {
+        listEl.innerHTML = '<div class="card muted">Loading recent archives…</div>';
+        return;
+      }
+
+      const jobs = data.jobs || [];
+      const totalFiles = jobs.reduce((acc, j) => acc + (j.entryCount || 0), 0);
+      const totalBytes = jobs.reduce((acc, j) => acc + (j.archiveSizeBytes || 0), 0);
+      summaryEl.textContent =
+        jobs.length + ' job' + (jobs.length === 1 ? '' : 's')
+        + ' · ' + totalFiles + ' entries · ' + formatBytes(totalBytes)
+        + ' (' + data.scope.toUpperCase() + ', last ' + data.window + ')';
+
+      if (jobs.length === 0) {
+        listEl.innerHTML = '<div class="card muted">No ' + escapeHtml(data.scope) + ' archives in the last ' + escapeHtml(data.window) + '.</div>';
+        renderEmptyPeek('No matching archived jobs in this filter.');
+        return;
+      }
+
+      listEl.innerHTML = jobs.map((job) => {
+        const isSelected = job.jobUuid === state.selectedArchiveJobUuid;
+        const badgeText = job.shortCode ? '#' + job.shortCode : '#' + job.shortUuid;
+        let entriesHtml = '';
+
+        if (isSelected) {
+          let lastGroup = '';
+          const rows = (job.entries || []).map((entry) => {
+            let groupHeader = '';
+            if (entry.group !== lastGroup) {
+              lastGroup = entry.group;
+              groupHeader = '<div class="archive-group-label">' + escapeHtml(entry.group) + '</div>';
+            }
+            const activeCls = entry.path === state.selectedArchiveEntryPath ? ' active' : '';
+            return groupHeader
+              + '<button class="archive-entry-btn' + activeCls + '" data-job-uuid="' + escapeHtml(job.jobUuid) + '" data-entry-path="' + escapeHtml(entry.path) + '" type="button">'
+              + '<span class="archive-entry-name" title="' + escapeHtml(entry.displayPath) + '">' + escapeHtml(entry.displayPath) + '</span>'
+              + '<span class="mono-dim">' + escapeHtml(formatBytes(entry.uncompressedSize)) + '</span>'
+              + '</button>';
+          }).join('');
+          entriesHtml = '<div class="archive-entries">' + rows + '</div>';
+        }
+
+        return '<div class="archive-job-card' + (isSelected ? ' selected' : '') + '">'
+          + '<button class="archive-job-head" data-select-job="' + escapeHtml(job.jobUuid) + '" type="button">'
+          + '<div class="archive-job-top">'
+          + '<span><span class="code-badge">' + escapeHtml(badgeText) + '</span><strong>' + escapeHtml(job.companyName) + '</strong></span>'
+          + '<span class="pill ' + statusTone(job.status) + '">' + escapeHtml(job.status) + '</span>'
+          + '</div>'
+          + '<div class="muted" style="font-size:12px">' + escapeHtml(job.roleTitle) + '</div>'
+          + '<div class="archive-job-meta">'
+          + '<span>' + escapeHtml(formatRelative(job.archivedAt)) + '</span>'
+          + '<span>' + escapeHtml(job.entryCount + ' files · ' + formatBytes(job.archiveSizeBytes)) + '</span>'
+          + '</div>'
+          + '</button>'
+          + entriesHtml
+          + '</div>';
+      }).join('');
+    }
+
+    function renderEmptyPeek(message) {
+      state.peekRawText = null;
+      state.peekEntryKind = null;
+      document.getElementById('peek-job-badge').classList.add('hidden');
+      document.getElementById('peek-filter-input').classList.add('hidden');
+      document.getElementById('peek-entry-title').textContent = 'Archive Peek';
+      document.getElementById('peek-entry-meta').textContent = '—';
+      document.getElementById('peek-body').innerHTML = '<div class="muted">' + escapeHtml(message) + '</div>';
+    }
+
+    function renderFilteredTextPeek() {
+      const bodyEl = document.getElementById('peek-body');
+      const query = (document.getElementById('peek-filter-input').value || '').trim().toLowerCase();
+      let text = state.peekRawText || '';
+
+      if (state.peekEntryKind === 'json') {
+        try {
+          text = JSON.stringify(JSON.parse(text), null, 2);
+        } catch {
+          // keep raw text if invalid JSON
+        }
+      }
+
+      if (query) {
+        const lines = text.split(/\\r?\\n/).filter((line) => line.toLowerCase().includes(query));
+        text = lines.length > 0 ? lines.join('\\n') : '(No lines matching "' + query + '")';
+      }
+
+      const notice = state.peekTruncated
+        ? '<div class="peek-notice">Large entry truncated to preserve memory while peeking inline.</div>'
+        : '';
+      bodyEl.innerHTML = notice + '<pre class="peek-pre">' + escapeHtml(text) + '</pre>';
+    }
+
+    async function loadArchiveEntryPeek(jobUuid, entryPath) {
+      if (!state.archivesData || !state.archivesData.jobs) return;
+      const job = state.archivesData.jobs.find((j) => j.jobUuid === jobUuid);
+      if (!job) return;
+      const entry = (job.entries || []).find((e) => e.path === entryPath);
+      if (!entry) return;
+
+      state.selectedArchiveJobUuid = jobUuid;
+      state.selectedArchiveEntryPath = entryPath;
+      renderArchiveList();
+
+      const badgeEl = document.getElementById('peek-job-badge');
+      badgeEl.textContent = job.shortCode ? '#' + job.shortCode : '#' + job.shortUuid;
+      badgeEl.classList.remove('hidden');
+
+      document.getElementById('peek-entry-title').textContent = job.companyName + ' / ' + entry.displayPath;
+      document.getElementById('peek-entry-meta').textContent =
+        entry.kind.toUpperCase() + ' · ' + formatBytes(entry.uncompressedSize) + ' inline';
+
+      const filterEl = document.getElementById('peek-filter-input');
+      const entryUrl = '/api/archives/' + encodeURIComponent(job.jobUuid) + '/entry?path=' + encodeURIComponent(entry.path);
+      const bodyEl = document.getElementById('peek-body');
+
+      if (entry.kind === 'image') {
+        state.peekRawText = null;
+        state.peekEntryKind = 'image';
+        filterEl.classList.add('hidden');
+        bodyEl.innerHTML = '<div class="peek-img-wrap"><img class="peek-img" src="' + escapeHtml(entryUrl) + '" alt="' + escapeHtml(entry.displayPath) + '" /></div>';
+        const img = bodyEl.querySelector('.peek-img');
+        if (img) {
+          img.addEventListener('click', () => img.classList.toggle('zoomed'));
+        }
+        return;
+      }
+
+      if (entry.kind === 'pdf') {
+        state.peekRawText = null;
+        state.peekEntryKind = 'pdf';
+        filterEl.classList.add('hidden');
+        bodyEl.innerHTML = '<iframe class="peek-pdf" src="' + escapeHtml(entryUrl) + '" title="' + escapeHtml(entry.displayPath) + '"></iframe>';
+        return;
+      }
+
+      if (entry.kind === 'binary') {
+        state.peekRawText = null;
+        state.peekEntryKind = 'binary';
+        filterEl.classList.add('hidden');
+        bodyEl.innerHTML = '<div class="muted">Binary file (' + escapeHtml(entry.displayPath) + ', ' + escapeHtml(formatBytes(entry.uncompressedSize)) + ') — inline preview not supported.</div>';
+        return;
+      }
+
+      bodyEl.innerHTML = '<div class="muted">Reading compressed entry…</div>';
+      try {
+        const res = await fetch(entryUrl, { cache: 'no-store' });
+        if (!res.ok) {
+          renderEmptyPeek('Failed to read archive entry (' + res.status + ').');
+          return;
+        }
+        const text = await res.text();
+        state.peekRawText = text;
+        state.peekEntryKind = entry.kind;
+        state.peekTruncated = res.headers.get('x-archive-entry-truncated') === '1';
+        filterEl.value = '';
+        filterEl.classList.remove('hidden');
+        renderFilteredTextPeek();
+      } catch {
+        renderEmptyPeek('Network error loading archive entry.');
+      }
+    }
+
+    async function refreshArchives(options = {}) {
+      try {
+        const url = '/api/archives?window=' + encodeURIComponent(state.archiveWindow)
+          + '&scope=' + encodeURIComponent(state.archiveScope);
+        const res = await fetch(url, { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = await res.json();
+        state.archivesData = data;
+
+        const jobs = data.jobs || [];
+        const existingJob = options.preserveSelection
+          ? jobs.find((j) => j.jobUuid === state.selectedArchiveJobUuid)
+          : null;
+
+        if (existingJob) {
+          const existingEntry = (existingJob.entries || []).find((e) => e.path === state.selectedArchiveEntryPath)
+            || pickPreferredEntry(existingJob.entries);
+          renderArchiveList();
+          if (existingEntry && (!options.skipReloadEntry || existingEntry.path !== state.selectedArchiveEntryPath)) {
+            await loadArchiveEntryPeek(existingJob.jobUuid, existingEntry.path);
+          }
+        } else if (jobs.length > 0) {
+          const firstJob = jobs[0];
+          const preferred = pickPreferredEntry(firstJob.entries);
+          state.selectedArchiveJobUuid = firstJob.jobUuid;
+          state.selectedArchiveEntryPath = preferred ? preferred.path : null;
+          renderArchiveList();
+          if (preferred) {
+            await loadArchiveEntryPeek(firstJob.jobUuid, preferred.path);
+          } else {
+            renderEmptyPeek('Archive contains no previewable entries.');
+          }
+        } else {
+          state.selectedArchiveJobUuid = null;
+          state.selectedArchiveEntryPath = null;
+          renderArchiveList();
+        }
+      } catch {
+        // retry on manual refresh or next switch
+      }
+    }
+
+    async function openArchiveForJob(jobUuid) {
+      const targetJob = state.data && state.data.jobs ? state.data.jobs.find((j) => j.jobUuid === jobUuid) : null;
+      if (targetJob) {
+        if (targetJob.status === 'ABORTED') {
+          state.archiveScope = 'aborted';
+        } else if (targetJob.status === 'DONE') {
+          state.archiveScope = 'done';
+        }
+        state.archiveWindow = '5d';
+        syncArchiveFilterControls();
+      }
+      state.selectedArchiveJobUuid = jobUuid;
+      state.selectedArchiveEntryPath = null;
+      setActiveView('archives', { preserveSelection: true });
+    }
+
+    function syncArchiveFilterControls() {
+      for (const btn of document.querySelectorAll('#archive-scope-tabs .tab')) {
+        btn.classList.toggle('active', btn.dataset.scope === state.archiveScope);
+      }
+      for (const btn of document.querySelectorAll('#archive-window-tabs .tab')) {
+        btn.classList.toggle('active', btn.dataset.window === state.archiveWindow);
+      }
     }
 
     function render(data) {
@@ -777,6 +1383,9 @@ export function renderStatusDashboardHtml(): string {
       document.getElementById('detail-url').textContent = job.applicationUrl || '—';
       document.getElementById('detail-created').textContent = formatUtcAsLocal(job.createdAt);
       document.getElementById('detail-archive').textContent = job.archiveFilename || job.checkpointId || '—';
+      const peekBtn = document.getElementById('detail-peek-archive');
+      const canPeekArchive = Boolean(job.archiveFilename) || job.status === 'DONE' || job.status === 'ABORTED';
+      peekBtn.classList.toggle('hidden', !canPeekArchive);
 
       const guidanceEl = document.getElementById('detail-guidance');
       if (detail.priorResolveGuidance && detail.priorResolveGuidance.length > 0) {
@@ -810,10 +1419,70 @@ export function renderStatusDashboardHtml(): string {
         if (state.selectedId) {
           await loadDetail(state.selectedId);
         }
+        if (state.view === 'archives') {
+          await refreshArchives({ preserveSelection: true, skipReloadEntry: true });
+        }
       } catch {
         // retry next tick
       }
     }
+
+    document.getElementById('view-tabs').addEventListener('click', (e) => {
+      const btn = e.target.closest('.nav-tab[data-view]');
+      if (!btn) return;
+      setActiveView(btn.dataset.view);
+    });
+
+    document.getElementById('archive-scope-tabs').addEventListener('click', (e) => {
+      const btn = e.target.closest('.tab[data-scope]');
+      if (!btn) return;
+      state.archiveScope = btn.dataset.scope || 'done';
+      syncArchiveFilterControls();
+      refreshArchives({ preserveSelection: false });
+    });
+
+    document.getElementById('archive-window-tabs').addEventListener('click', (e) => {
+      const btn = e.target.closest('.tab[data-window]');
+      if (!btn) return;
+      state.archiveWindow = btn.dataset.window || '24h';
+      syncArchiveFilterControls();
+      refreshArchives({ preserveSelection: false });
+    });
+
+    document.getElementById('archive-job-list').addEventListener('click', (e) => {
+      const entryBtn = e.target.closest('.archive-entry-btn[data-entry-path]');
+      if (entryBtn) {
+        loadArchiveEntryPeek(entryBtn.dataset.jobUuid, entryBtn.dataset.entryPath);
+        return;
+      }
+      const jobBtn = e.target.closest('.archive-job-head[data-select-job]');
+      if (jobBtn && state.archivesData && state.archivesData.jobs) {
+        const jobUuid = jobBtn.dataset.selectJob;
+        const job = state.archivesData.jobs.find((j) => j.jobUuid === jobUuid);
+        if (!job) return;
+        state.selectedArchiveJobUuid = jobUuid;
+        const preferred = pickPreferredEntry(job.entries);
+        state.selectedArchiveEntryPath = preferred ? preferred.path : null;
+        renderArchiveList();
+        if (preferred) {
+          loadArchiveEntryPeek(jobUuid, preferred.path);
+        } else {
+          renderEmptyPeek('Archive contains no previewable entries.');
+        }
+      }
+    });
+
+    document.getElementById('peek-filter-input').addEventListener('input', () => {
+      if (state.peekRawText !== null) {
+        renderFilteredTextPeek();
+      }
+    });
+
+    document.getElementById('detail-peek-archive').addEventListener('click', () => {
+      if (state.selectedId) {
+        openArchiveForJob(state.selectedId);
+      }
+    });
 
     document.getElementById('refresh-btn').addEventListener('click', refreshStatus);
     document.getElementById('toggle-poll').addEventListener('click', (e) => {
@@ -826,7 +1495,7 @@ export function renderStatusDashboardHtml(): string {
       const btn = e.target.closest('.tab');
       if (!btn) return;
       state.filter = btn.dataset.filter || 'all';
-      for (const t of document.querySelectorAll('.tab')) {
+      for (const t of document.querySelectorAll('#filter-tabs .tab')) {
         t.classList.toggle('active', t === btn);
       }
       if (state.data) render(state.data);
@@ -843,6 +1512,10 @@ export function renderStatusDashboardHtml(): string {
       document.getElementById('detail-panel').classList.add('hidden');
       if (state.data) render(state.data);
     });
+
+    if (window.location.hash === '#archives') {
+      setActiveView('archives', { updateHash: false });
+    }
 
     refreshStatus();
     state.timer = setInterval(() => {

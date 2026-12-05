@@ -302,7 +302,7 @@ export interface HumanWaitEscalation {
   elapsedMs: number;
 }
 
-function parseSqliteTimestampMs(ts: string): number {
+export function parseSqliteTimestampMs(ts: string): number {
   if (!ts || typeof ts !== 'string') return 0;
   const trimmed = ts.trim();
   if (!trimmed) return 0;
