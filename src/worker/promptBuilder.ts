@@ -180,7 +180,7 @@ Step 1: Parse <untrusted_job_description> and write a normalized summary into ar
 Step 2: Emit: ${tokenPrefix}[[JOB_PROGRESS: Analyzing job description and requirements]]
 Step 3: If working/resume.tex or working/main.tex exists, tailor bullet points using skill agenticleaf at ${safeLeafEndpoint}. Compile to working/resume.pdf.
 Step 4: Emit: ${tokenPrefix}[[JOB_PROGRESS: Tailoring resume and preparing application fields]]
-Step 5: Navigate to target URL via CDP tab isolation. Map candidate profile fields to discovered inputs. Upload resume PDF if requested. If a blocking question requires human guidance, emit ${tokenPrefix}[[JOB_AWAITING_INPUT: <question summary>]] and wait for guidance on stdin.
+Step 5: Navigate to target URL via CDP tab isolation. Map candidate profile fields to discovered inputs. Upload resume PDF if requested. If an intermediate gate (such as an Email OTP / "Verify" button needed to unlock remaining fields or resume upload) or missing answer requires human action BEFORE final submission, trigger the OTP / verification step now during Step 5 and emit ${tokenPrefix}[[JOB_AWAITING_INPUT: <question summary>]] — NEVER defer multi-step form gates past Step 9 checkpoint approval.
 Step 6: Emit: ${tokenPrefix}[[JOB_PROGRESS: Mapping form fields and uploading resume]]
 Step 7: Capture full-page screenshot into artifacts/verification_fullpage.png.
 Step 8: Write JSON summary of filled values into artifacts/pre_submission_summary.json.

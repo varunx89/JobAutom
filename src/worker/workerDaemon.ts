@@ -7,7 +7,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { CanonicalJobPosting as JobPostingSchema, CandidateMasterProfile as ProfileSchema } from '../config/schemas.ts';
 import type { AppConfig as AppConfigType } from '../config/types.ts';
 import { recordAuditEvent } from '../db/auditRepo.ts';
-import { ConflictError, QueueRepository, StaleLeaseError, type QueueJobRecord } from '../db/queueRepo.ts';
+import { ConflictError, parseSqliteTimestampMs, QueueRepository, StaleLeaseError, type QueueJobRecord } from '../db/queueRepo.ts';
 import { computeProfileFingerprint, loadCandidateProfile, verifyFactualIntegrity } from '../domain/candidate.ts';
 import { loadLearnedAnswers } from '../domain/learnedAnswers.ts';
 import { sanitizeNameForFilename } from '../domain/payload.ts';
@@ -481,6 +481,29 @@ export class WorkerDaemon implements SolverWorkerBridge {
       if (this.activeSession) {
         await this.monitorActiveSession();
         return;
+      }
+
+      // Recover any orphaned SUBMITTING job without waiting 15m for lease expiration
+      const submittingRow = this.db
+        .prepare("SELECT * FROM queue_jobs WHERE status = 'SUBMITTING' ORDER BY queue_id ASC LIMIT 1")
+        .get() as QueueJobRecord | undefined;
+      if (submittingRow) {
+        const intentMs = submittingRow.submission_intent_at
+          ? parseSqliteTimestampMs(submittingRow.submission_intent_at)
+          : parseSqliteTimestampMs(submittingRow.status_updated_at || submittingRow.updated_at);
+        const submitElapsedSec = intentMs > 0 ? (Date.now() - intentMs) / 1000 : 0;
+        const pidDead = Boolean(
+          submittingRow.worker_pid &&
+            submittingRow.worker_pid !== process.pid &&
+            !isPidAlive(submittingRow.worker_pid)
+        );
+        if (pidDead || submitElapsedSec > this.config.agy.submitTimeoutSec) {
+          const reason = pidDead
+            ? `Submission process (PID ${submittingRow.worker_pid}) exited without completion signal`
+            : `Orphaned SUBMITTING job exceeded submit timeout (${Math.round(submitElapsedSec)}s > ${this.config.agy.submitTimeoutSec}s)`;
+          await this.handleSubmissionUncertain(submittingRow, reason);
+          return;
+        }
       }
 
       // Auto-finalize any job in COMPLETING (e.g. after /confirm_submitted on SUBMISSION_UNCERTAIN)
@@ -1428,6 +1451,18 @@ export class WorkerDaemon implements SolverWorkerBridge {
     const job = session.job;
     const solverChatId = this.config.telegram.solverChatId || null;
 
+    const latest = this.queueRepo.getByUuid(job.job_uuid);
+    if (
+      latest &&
+      (latest.status === CanonicalState.SUBMITTING || latest.status === CanonicalState.COMPLETING)
+    ) {
+      await this.handleSubmissionUncertain(
+        latest,
+        `Agent requested human input during ${latest.status}: ${reason}`
+      );
+      return;
+    }
+
     try {
       this.queueRepo.transition({
         jobUuid: job.job_uuid,
@@ -1878,6 +1913,8 @@ export class WorkerDaemon implements SolverWorkerBridge {
 
     if (this.activeSession && this.activeSession.job.job_uuid === job.job_uuid) {
       await this.terminateActiveSession(job.job_uuid, this.activeSession.instance.pid ?? null, 'SIGKILL');
+    } else if (job.worker_pid && job.worker_pid !== process.pid) {
+      await terminateProcessTree(job.worker_pid, 'SIGKILL').catch(() => {});
     }
 
     const currentJob = this.queueRepo.getByUuid(job.job_uuid);
@@ -1886,13 +1923,17 @@ export class WorkerDaemon implements SolverWorkerBridge {
       (currentJob.status === CanonicalState.SUBMITTING ||
         currentJob.status === CanonicalState.COMPLETING)
     ) {
+      const expectedWorkerId =
+        leaseEpoch !== undefined
+          ? this.config.queue.workerInstanceId
+          : (currentJob.leased_by_worker ?? undefined);
       try {
         if (currentJob.status === CanonicalState.SUBMITTING) {
           this.queueRepo.markSubmissionUncertain({
             jobUuid: job.job_uuid,
             actor: 'SYSTEM',
             reason,
-            expectedWorkerId: this.config.queue.workerInstanceId,
+            expectedWorkerId,
             expectedLeaseEpoch: leaseEpoch,
           });
         } else {
@@ -1902,7 +1943,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
             toStatus: CanonicalState.SUBMISSION_UNCERTAIN,
             actor: 'SYSTEM',
             reason,
-            expectedWorkerId: this.config.queue.workerInstanceId,
+            expectedWorkerId,
             expectedLeaseEpoch: leaseEpoch,
             patch: { errorReason: reason, notes: reason },
           });

@@ -172,6 +172,9 @@ test('WorkerDaemon: strictSubmissionBoundary=true Fails Closed on Unrestricted A
   const bot = createNoopBotClient();
   const worker = new WorkerDaemon(db, config, new FakeAgyAdapter(), bot, bot);
 
+  // Prime boot recovery so this test exercises the runtime step() sweep
+  await worker.step();
+
   repo.enqueue({
     jobUuid: 'uuid-strict-1',
     telegramChatId: -1001,
@@ -355,5 +358,162 @@ test('WorkerDaemon: Auto-finalizes COMPLETING job after /confirm_submitted to DO
   assert.equal(fs.existsSync(wsPaths.workspaceDir), false);
 
   await worker.stop();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+});
+
+test('WorkerDaemon.step() recovers orphaned SUBMITTING job with dead PID to SUBMISSION_UNCERTAIN without waiting for lease expiry', async () => {
+  const db = new DatabaseSync(':memory:');
+  runMigrations(db);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'jobautom-sub-orphan-'));
+  const tmpWorkspace = path.join(tmpRoot, 'workspaces');
+  const tmpArchive = path.join(tmpRoot, 'archives');
+  const tmpConfig = path.join(tmpRoot, 'config');
+  writeTempCandidateProfile(tmpConfig);
+
+  const config = loadConfig({
+    paths: {
+      workspaceRoot: tmpWorkspace,
+      archiveDir: tmpArchive,
+      configDir: tmpConfig,
+    } as any,
+    agy: {
+      launchAdapter: 'fake',
+      strictSubmissionBoundary: false,
+    } as any,
+    telemetry: {
+      provider: 'disabled',
+    } as any,
+  });
+
+  const repo = new QueueRepository(db);
+  const bot = createNoopBotClient();
+  const worker = new WorkerDaemon(db, config, new FakeAgyAdapter(), bot, bot);
+
+  // Prime boot recovery so this test exercises the runtime step() sweep
+  await worker.step();
+
+  repo.enqueue({
+    jobUuid: 'uuid-sub-orphan-1',
+    telegramChatId: -1001,
+    telegramMessageId: 77,
+    telegramUserId: 9001,
+    dedupHash: 'dedup-sub-orphan-1',
+    companyName: 'Juspay',
+    roleTitle: 'SDE Intern',
+    channelType: 'URL_DIRECT',
+    canonicalPayloadJson: JSON.stringify({
+      job_uuid: 'uuid-sub-orphan-1',
+      company_name: 'Juspay',
+      role_title: 'SDE Intern',
+      channel_type: 'URL_DIRECT',
+      application_target: { web_url: 'https://joinus.juspay.in/?jobId=DEV-BE02' },
+    }),
+  });
+
+  // Lease far in the future (900s), dead worker_pid (999999)
+  repo.dequeueNext(config.queue.workerInstanceId, 900, 999999);
+  repo.transition('uuid-sub-orphan-1', CanonicalState.RUNNING, 'WORKER', null);
+  repo.transition('uuid-sub-orphan-1', CanonicalState.PAUSED_WAITING_VERIFICATION, 'WORKER', null, {
+    checkpointId: 'cp-sub-orphan-1',
+    approvalNonceHash: 'nonce-hash-orphan-1',
+    approvalExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+  });
+  repo.authorizeAndStartSubmission({
+    jobUuid: 'uuid-sub-orphan-1',
+    checkpointId: 'cp-sub-orphan-1',
+    approvalNonceHash: 'nonce-hash-orphan-1',
+    approvedBy: 501,
+    submissionBoundaryMode: 'enforced_token',
+  });
+
+  assert.equal(repo.getByUuid('uuid-sub-orphan-1')?.status, CanonicalState.SUBMITTING);
+
+  await worker.step();
+
+  const recovered = repo.getByUuid('uuid-sub-orphan-1');
+  assert.equal(recovered?.status, CanonicalState.SUBMISSION_UNCERTAIN);
+  assert.match(recovered?.error_reason || '', /exited without completion signal/);
+
+  await worker.stop();
+  db.close();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+});
+
+test('WorkerDaemon.handleAwaitingInput() during SUBMITTING escalates cleanly to SUBMISSION_UNCERTAIN instead of stranding', async () => {
+  const db = new DatabaseSync(':memory:');
+  runMigrations(db);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'jobautom-sub-await-'));
+  const tmpWorkspace = path.join(tmpRoot, 'workspaces');
+  const tmpArchive = path.join(tmpRoot, 'archives');
+  const tmpConfig = path.join(tmpRoot, 'config');
+  writeTempCandidateProfile(tmpConfig);
+
+  const config = loadConfig({
+    paths: {
+      workspaceRoot: tmpWorkspace,
+      archiveDir: tmpArchive,
+      configDir: tmpConfig,
+    } as any,
+    agy: {
+      launchAdapter: 'fake',
+      strictSubmissionBoundary: false,
+    } as any,
+    telemetry: {
+      provider: 'disabled',
+    } as any,
+  });
+
+  const repo = new QueueRepository(db);
+  const bot = createNoopBotClient();
+  const worker = new WorkerDaemon(db, config, new FakeAgyAdapter(), bot, bot);
+
+  // Prime boot recovery so this test exercises the runtime step() sweep
+  await worker.step();
+
+  repo.enqueue({
+    jobUuid: 'uuid-sub-await-1',
+    telegramChatId: -1001,
+    telegramMessageId: 88,
+    telegramUserId: 9001,
+    dedupHash: 'dedup-sub-await-1',
+    companyName: 'Juspay',
+    roleTitle: 'SDE Intern',
+    channelType: 'URL_DIRECT',
+    canonicalPayloadJson: '{}',
+  });
+
+  repo.dequeueNext(config.queue.workerInstanceId, 900);
+  repo.transition('uuid-sub-await-1', CanonicalState.RUNNING, 'WORKER', null);
+  repo.transition('uuid-sub-await-1', CanonicalState.PAUSED_WAITING_VERIFICATION, 'WORKER', null, {
+    checkpointId: 'cp-sub-await-1',
+    approvalNonceHash: 'nonce-hash-await-1',
+    approvalExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+  });
+  repo.authorizeAndStartSubmission({
+    jobUuid: 'uuid-sub-await-1',
+    checkpointId: 'cp-sub-await-1',
+    approvalNonceHash: 'nonce-hash-await-1',
+    approvedBy: 501,
+    submissionBoundaryMode: 'enforced_token',
+  });
+
+  const job = repo.getByUuid('uuid-sub-await-1')!;
+  const fakeSession = {
+    job,
+    paths: { logsDir: tmpRoot },
+    instance: { pid: null, isAlive: false },
+    leaseEpoch: job.lease_epoch,
+  };
+
+  await (worker as any).handleAwaitingInput(fakeSession, 'Email OTP verification code sent');
+
+  const updated = repo.getByUuid('uuid-sub-await-1');
+  assert.equal(updated?.status, CanonicalState.SUBMISSION_UNCERTAIN);
+  assert.match(updated?.error_reason || '', /Email OTP verification code sent/);
+
+  await worker.stop();
+  db.close();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 });

@@ -787,9 +787,16 @@ export class SolverService {
         allowActive: true,
       });
       if (!res.cancelled) {
+        const ref = this.formatJobTag(targetJob);
+        const hint =
+          targetJob.status === CanonicalState.SUBMITTING
+            ? ' Run <code>/force_unlock --ack-uncertain</code> first, then confirm submitted or not submitted.'
+            : targetJob.status === CanonicalState.SUBMISSION_UNCERTAIN
+              ? ` Use <code>/confirm_submitted ${ref}</code> or <code>/confirm_not_submitted ${ref}</code>.`
+              : '';
         await this.sendMessageWithReplyFallback(
           chatId,
-          `⚠️ Cannot cancel <code>#JOB-${escapeHtml(targetJob.job_uuid.slice(0, 8))}</code> in state <code>${escapeHtml(targetJob.status)}</code>.`,
+          `⚠️ Cannot cancel ${ref} in state <code>${escapeHtml(targetJob.status)}</code>.${hint}`,
           msg.message_id
         );
         return {
@@ -1120,9 +1127,16 @@ export class SolverService {
       targetJob.status === CanonicalState.REJECTED ||
       targetJob.status === CanonicalState.ABORTED
     ) {
+      const ref = this.formatJobTag(targetJob);
+      const hint =
+        targetJob.status === CanonicalState.SUBMISSION_UNCERTAIN
+          ? ` Use <code>/confirm_not_submitted ${ref}</code> (aborts &amp; unlocks queue) or <code>/confirm_submitted ${ref}</code>.`
+          : targetJob.status === CanonicalState.SUBMITTING
+            ? ` Run <code>/force_unlock --ack-uncertain</code> first, then <code>/confirm_not_submitted ${ref}</code>.`
+            : '';
       await this.sendMessageWithReplyFallback(
         chatId,
-        `⚠️ Cannot reject job <code>#JOB-${escapeHtml(targetJob.job_uuid.slice(0, 8))}</code> in state <code>${escapeHtml(targetJob.status)}</code>.`,
+        `⚠️ Cannot reject job ${ref} in state <code>${escapeHtml(targetJob.status)}</code>.${hint}`,
         replyToMessageId
       );
       return {
@@ -1194,10 +1208,15 @@ export class SolverService {
       targetJob.status !== CanonicalState.PAUSED_WAITING_VERIFICATION &&
       targetJob.status !== CanonicalState.AWAITING_INPUT
     ) {
+      const ref = this.formatJobTag(targetJob);
       const hint =
         targetJob.status === CanonicalState.COMPLETING
           ? ' Use <code>/retry_archive</code> if archival failed.'
-          : '';
+          : targetJob.status === CanonicalState.SUBMISSION_UNCERTAIN
+            ? ` Use <code>/confirm_submitted ${ref}</code> or <code>/confirm_not_submitted ${ref}</code>.`
+            : targetJob.status === CanonicalState.SUBMITTING
+              ? ` Run <code>/force_unlock --ack-uncertain</code> if submission stalled, then confirm via <code>/confirm_submitted ${ref}</code> or <code>/confirm_not_submitted ${ref}</code>.`
+              : '';
       await this.sendMessageWithReplyFallback(
         chatId,
         `⚠️ Job is in state <code>${escapeHtml(targetJob.status)}</code>; <code>/resolve</code> is valid only in <code>PAUSED_WAITING_VERIFICATION</code> or <code>AWAITING_INPUT</code>.${hint}`,
