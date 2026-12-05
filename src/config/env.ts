@@ -8,6 +8,7 @@ import type {
   TelegramConfig,
   AgyCliConfig,
   SkillsConfig,
+  StatusUiConfig,
   TelemetryConfig,
   QueueConfig,
 } from './types.ts';
@@ -333,6 +334,21 @@ export function loadConfig(overrides: DeepPartial<AppConfig> = {}): AppConfig {
         : (fileCfg.queue?.estimatedWaitMinutesPerJob ?? 8.5),
   };
 
+  const statusUi: StatusUiConfig = {
+    enabled:
+      process.env.STATUS_UI_ENABLED !== undefined
+        ? process.env.STATUS_UI_ENABLED.toLowerCase() !== 'false'
+        : (fileCfg.statusUi?.enabled ?? true),
+    port:
+      process.env.STATUS_UI_PORT !== undefined
+        ? parseIntSafe(process.env.STATUS_UI_PORT, 3020)
+        : (fileCfg.statusUi?.port ?? 3020),
+    host:
+      process.env.STATUS_UI_HOST?.trim() ||
+      fileCfg.statusUi?.host?.trim() ||
+      'local_and_tailscale',
+  };
+
   return {
     paths,
     telegram: {
@@ -349,6 +365,7 @@ export function loadConfig(overrides: DeepPartial<AppConfig> = {}): AppConfig {
     skills: { ...skills, ...overrides.skills },
     telemetry: { ...telemetry, ...overrides.telemetry },
     queue: { ...queue, ...overrides.queue },
+    statusUi: { ...statusUi, ...overrides.statusUi },
   };
 }
 

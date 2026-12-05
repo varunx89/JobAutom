@@ -14,6 +14,7 @@ import { WorkerDaemon } from './worker/workerDaemon.ts';
 import { IngestionService } from './telegram/ingestionService.ts';
 import { SolverService } from './telegram/solverService.ts';
 import { TelegramPollingLoop } from './telegram/polling.ts';
+import { startStatusServer, type StatusHttpServerHandle } from './web/statusServer.ts';
 
 /**
  * Main JobAutom Orchestrator Entry Point
@@ -86,9 +87,21 @@ export async function main(): Promise<void> {
   pollingLoop.start();
   console.log(`[JobAutom] Telegram polling loops started (ingestion + solver bots).`);
 
-  // ── 7. Start worker daemon ────────────────────────────────────────────────
+  // ── 7. Start worker daemon & optional local/Tailscale status UI ──────────
   workerDaemon.start(2000);
   console.log(`[JobAutom] Worker daemon running (Instance: ${config.queue.workerInstanceId}, Concurrency = 1).`);
+
+  let statusServer: StatusHttpServerHandle | undefined;
+  if (config.statusUi.enabled) {
+    try {
+      statusServer = await startStatusServer(db, config);
+      if (statusServer.urls.length > 0) {
+        console.log(`[JobAutom] Status UI listening on ${statusServer.urls.join(', ')}`);
+      }
+    } catch (err: any) {
+      console.warn(`[JobAutom] WARNING: Status UI startup failed (non-fatal): ${err?.message ?? err}`);
+    }
+  }
 
   // ── 8. Graceful shutdown ──────────────────────────────────────────────────
   const shutdown = async (signal: string) => {
@@ -104,6 +117,14 @@ export async function main(): Promise<void> {
       console.log(`[JobAutom] Worker daemon stopped.`);
     } catch (err: any) {
       console.error(`[JobAutom] Error stopping worker daemon: ${err?.message ?? err}`);
+    }
+    if (statusServer) {
+      try {
+        await statusServer.stop();
+        console.log(`[JobAutom] Status UI stopped.`);
+      } catch (err: any) {
+        console.error(`[JobAutom] Error stopping Status UI: ${err?.message ?? err}`);
+      }
     }
     process.exit(0);
   };

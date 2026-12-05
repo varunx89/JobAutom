@@ -72,6 +72,12 @@ export interface QueueConfig {
   estimatedWaitMinutesPerJob: number;
 }
 
+export interface StatusUiConfig {
+  enabled: boolean;
+  port: number;
+  host: string;
+}
+
 export interface AppConfig {
   paths: SystemPaths;
   telegram: TelegramConfig;
@@ -79,4 +85,5 @@ export interface AppConfig {
   skills: SkillsConfig;
   telemetry: TelemetryConfig;
   queue: QueueConfig;
+  statusUi: StatusUiConfig;
 }
