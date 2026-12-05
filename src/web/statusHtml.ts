@@ -43,9 +43,13 @@ export function renderStatusDashboardHtml(): string {
     }
 
     .container {
-      max-width: 1180px;
+      max-width: 1220px;
       margin: 0 auto;
-      padding: 24px 20px 48px;
+      padding: 22px 20px 44px;
+    }
+
+    @media (max-width: 640px) {
+      .container { padding: 14px 12px 32px; }
     }
 
     /* Header */
@@ -109,6 +113,11 @@ export function renderStatusDashboardHtml(): string {
       background: var(--surface-2);
     }
 
+    .btn:disabled {
+      opacity: 0.4;
+      cursor: default;
+    }
+
     .pill {
       display: inline-flex;
       align-items: center;
@@ -147,7 +156,7 @@ export function renderStatusDashboardHtml(): string {
     @media (max-width: 920px) {
       .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
-    @media (max-width: 520px) {
+    @media (max-width: 380px) {
       .grid-4 { grid-template-columns: 1fr; }
     }
 
@@ -453,6 +462,21 @@ export function renderStatusDashboardHtml(): string {
       border-radius: 4px;
     }
 
+    @media (max-width: 900px) {
+      th, td { padding: 9px 10px; }
+    }
+    @media (max-width: 640px) {
+      .topbar { gap: 10px; padding-bottom: 14px; margin-bottom: 14px; }
+      .controls { width: 100%; justify-content: space-between; }
+      .metric-value { font-size: 17px; }
+      .card { padding: 12px; }
+      th:nth-child(3), td:nth-child(3),
+      th:nth-child(5), td:nth-child(5),
+      th:nth-child(7), td:nth-child(7) {
+        display: none;
+      }
+      .btn, .tab, .nav-tab { min-height: 32px; }
+    }
     .muted { color: var(--muted); }
     .hidden { display: none !important; }
 
@@ -505,19 +529,161 @@ export function renderStatusDashboardHtml(): string {
 
     .archive-layout {
       display: grid;
-      grid-template-columns: 350px minmax(0, 1fr);
+      grid-template-columns: minmax(290px, 340px) minmax(0, 1fr);
       gap: 14px;
       align-items: start;
     }
 
-    @media (max-width: 900px) {
-      .archive-layout { grid-template-columns: 1fr; }
+    .archive-sidebar {
+      position: sticky;
+      top: 14px;
+      max-height: calc(100vh - 28px);
+      overflow-y: auto;
+    }
+
+    .archive-drawer-head,
+    .archive-backdrop,
+    .mobile-viewer-nav {
+      display: none;
     }
 
     .archive-job-list {
       display: flex;
       flex-direction: column;
       gap: 10px;
+    }
+
+    .mobile-job-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+    }
+
+    .mobile-drawer-btn {
+      flex: 1;
+      min-width: 0;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: var(--surface-2);
+      border: 1px solid var(--border-strong);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 6px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      text-align: left;
+      min-height: 34px;
+    }
+
+    .mobile-drawer-label {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .mobile-step-btns {
+      display: inline-flex;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .mobile-file-strip {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      overflow-x: auto;
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(11, 13, 16, 0.55);
+      -webkit-overflow-scrolling: touch;
+      scrollbar-width: thin;
+    }
+
+    .strip-pill {
+      flex: 0 0 auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .strip-pill.active {
+      color: var(--text);
+      background: var(--surface-2);
+      border-color: var(--blue);
+    }
+
+    @media (max-width: 959px) {
+      .archive-layout {
+        display: block;
+      }
+
+      .mobile-viewer-nav {
+        display: block;
+      }
+
+      .archive-backdrop.open {
+        display: block;
+        position: fixed;
+        inset: 0;
+        z-index: 50;
+        background: rgba(0, 0, 0, 0.62);
+      }
+
+      .archive-sidebar {
+        position: fixed;
+        top: 0;
+        bottom: 0;
+        left: 0;
+        width: min(88vw, 370px);
+        max-height: none;
+        z-index: 60;
+        background: var(--bg);
+        border-right: 1px solid var(--border-strong);
+        display: flex;
+        flex-direction: column;
+        transform: translateX(-104%);
+        transition: transform 0.2s ease;
+        overflow: hidden;
+      }
+
+      .archive-sidebar.open {
+        transform: translateX(0);
+      }
+
+      .archive-drawer-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 12px 14px;
+        border-bottom: 1px solid var(--border);
+        background: var(--surface);
+        flex-shrink: 0;
+      }
+
+      .archive-job-list {
+        padding: 12px;
+        overflow-y: auto;
+        flex: 1;
+        -webkit-overflow-scrolling: touch;
+      }
+
+      .archive-entry-btn {
+        padding: 9px 10px;
+      }
     }
 
     .archive-job-card {
@@ -627,6 +793,17 @@ export function renderStatusDashboardHtml(): string {
       flex-direction: column;
     }
 
+    @media (min-width: 960px) {
+      .peek-card {
+        position: sticky;
+        top: 14px;
+      }
+    }
+
+    @media (max-width: 959px) {
+      .peek-card { min-height: 360px; }
+    }
+
     .peek-head {
       padding: 12px 16px;
       border-bottom: 1px solid var(--border);
@@ -697,7 +874,7 @@ export function renderStatusDashboardHtml(): string {
 
     .peek-img {
       max-width: 100%;
-      max-height: 760px;
+      max-height: clamp(280px, 65dvh, 760px);
       height: auto;
       border-radius: 4px;
       cursor: zoom-in;
@@ -710,10 +887,17 @@ export function renderStatusDashboardHtml(): string {
 
     .peek-pdf {
       width: 100%;
-      height: 760px;
+      height: clamp(420px, 70dvh, 800px);
       border: 1px solid var(--border);
       border-radius: 6px;
       background: #0d1015;
+    }
+
+    @media (max-width: 600px) {
+      .peek-head { padding: 10px 12px; }
+      .peek-body { padding: 10px 12px; }
+      .peek-tools { width: 100%; justify-content: space-between; }
+      .peek-search { flex: 1; width: auto; min-width: 0; }
     }
 
     .peek-notice {
@@ -879,11 +1063,31 @@ export function renderStatusDashboardHtml(): string {
       </div>
 
       <div class="archive-layout">
-        <div id="archive-job-list" class="archive-job-list">
-          <div class="card muted">Loading recent archives…</div>
-        </div>
+        <div id="archive-backdrop" class="archive-backdrop"></div>
+        <aside id="archive-sidebar" class="archive-sidebar" aria-label="Archived jobs and files">
+          <div class="archive-drawer-head">
+            <span class="section-title">Jobs &amp; Files</span>
+            <button id="close-archive-drawer" class="btn" type="button">Close</button>
+          </div>
+          <div id="archive-job-list" class="archive-job-list">
+            <div class="card muted">Loading recent archives…</div>
+          </div>
+        </aside>
 
         <div class="peek-card">
+          <div class="mobile-viewer-nav">
+            <div class="mobile-job-bar">
+              <button id="open-archive-drawer" class="mobile-drawer-btn" type="button">
+                <span>☰</span>
+                <span id="mobile-drawer-label" class="mobile-drawer-label">Jobs &amp; Files</span>
+              </button>
+              <div class="mobile-step-btns">
+                <button id="peek-prev-btn" class="btn" type="button" aria-label="Previous file">‹</button>
+                <button id="peek-next-btn" class="btn" type="button" aria-label="Next file">›</button>
+              </div>
+            </div>
+            <div id="mobile-file-strip" class="mobile-file-strip" aria-label="Archive files"></div>
+          </div>
           <div class="peek-head">
             <div class="peek-title">
               <span id="peek-job-badge" class="code-badge hidden">#00</span>
@@ -1010,6 +1214,67 @@ export function renderStatusDashboardHtml(): string {
       }
       if (state.view === 'archives') {
         refreshArchives({ preserveSelection: Boolean(options.preserveSelection) });
+      } else {
+        setArchiveDrawerOpen(false);
+      }
+    }
+
+    function setArchiveDrawerOpen(open) {
+      const sidebar = document.getElementById('archive-sidebar');
+      const backdrop = document.getElementById('archive-backdrop');
+      if (!sidebar || !backdrop) return;
+      sidebar.classList.toggle('open', Boolean(open));
+      backdrop.classList.toggle('open', Boolean(open));
+    }
+
+    function stepArchiveEntry(delta) {
+      if (!state.archivesData || !state.archivesData.jobs) return;
+      const job = state.archivesData.jobs.find((j) => j.jobUuid === state.selectedArchiveJobUuid);
+      if (!job || !job.entries || job.entries.length === 0) return;
+      const idx = job.entries.findIndex((e) => e.path === state.selectedArchiveEntryPath);
+      const nextIdx = idx === -1 ? 0 : idx + delta;
+      if (nextIdx < 0 || nextIdx >= job.entries.length) return;
+      loadArchiveEntryPeek(job.jobUuid, job.entries[nextIdx].path);
+    }
+
+    function renderMobileViewerBar(jobs) {
+      const drawerLabel = document.getElementById('mobile-drawer-label');
+      const stripEl = document.getElementById('mobile-file-strip');
+      const prevBtn = document.getElementById('peek-prev-btn');
+      const nextBtn = document.getElementById('peek-next-btn');
+      if (!drawerLabel || !stripEl || !prevBtn || !nextBtn) return;
+
+      const selectedJob = (jobs || []).find((j) => j.jobUuid === state.selectedArchiveJobUuid) || null;
+      if (!selectedJob) {
+        drawerLabel.textContent = 'Jobs (' + (jobs ? jobs.length : 0) + ')';
+        stripEl.innerHTML = '';
+        prevBtn.disabled = true;
+        nextBtn.disabled = true;
+        return;
+      }
+
+      const codeText = selectedJob.shortCode ? '#' + selectedJob.shortCode : '#' + selectedJob.shortUuid;
+      const entries = selectedJob.entries || [];
+      drawerLabel.textContent = codeText + ' ' + selectedJob.companyName + ' (' + jobs.length + ' jobs · ' + entries.length + ' files)';
+
+      const curIdx = entries.findIndex((e) => e.path === state.selectedArchiveEntryPath);
+      prevBtn.disabled = curIdx <= 0;
+      nextBtn.disabled = curIdx === -1 || curIdx >= entries.length - 1;
+
+      stripEl.innerHTML = entries.map((entry) => {
+        const activeCls = entry.path === state.selectedArchiveEntryPath ? ' active' : '';
+        return '<button class="strip-pill' + activeCls + '" data-job-uuid="' + escapeHtml(selectedJob.jobUuid) + '" data-entry-path="' + escapeHtml(entry.path) + '" title="' + escapeHtml(entry.displayPath) + '" type="button">'
+          + escapeHtml(entry.name)
+          + '</button>';
+      }).join('');
+
+      const activePill = stripEl.querySelector('.strip-pill.active');
+      if (activePill && typeof activePill.scrollIntoView === 'function') {
+        try {
+          activePill.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
+        } catch {
+          // ignore smooth scroll fallback
+        }
       }
     }
 
@@ -1020,6 +1285,7 @@ export function renderStatusDashboardHtml(): string {
 
       if (!data) {
         listEl.innerHTML = '<div class="card muted">Loading recent archives…</div>';
+        renderMobileViewerBar([]);
         return;
       }
 
@@ -1033,6 +1299,7 @@ export function renderStatusDashboardHtml(): string {
 
       if (jobs.length === 0) {
         listEl.innerHTML = '<div class="card muted">No ' + escapeHtml(data.scope) + ' archives in the last ' + escapeHtml(data.window) + '.</div>';
+        renderMobileViewerBar([]);
         renderEmptyPeek('No matching archived jobs in this filter.');
         return;
       }
@@ -1075,6 +1342,8 @@ export function renderStatusDashboardHtml(): string {
           + entriesHtml
           + '</div>';
       }).join('');
+
+      renderMobileViewerBar(jobs);
     }
 
     function renderEmptyPeek(message) {
@@ -1449,9 +1718,37 @@ export function renderStatusDashboardHtml(): string {
       refreshArchives({ preserveSelection: false });
     });
 
+    document.getElementById('open-archive-drawer').addEventListener('click', () => {
+      setArchiveDrawerOpen(true);
+    });
+
+    document.getElementById('close-archive-drawer').addEventListener('click', () => {
+      setArchiveDrawerOpen(false);
+    });
+
+    document.getElementById('archive-backdrop').addEventListener('click', () => {
+      setArchiveDrawerOpen(false);
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        setArchiveDrawerOpen(false);
+      }
+    });
+
+    document.getElementById('peek-prev-btn').addEventListener('click', () => stepArchiveEntry(-1));
+    document.getElementById('peek-next-btn').addEventListener('click', () => stepArchiveEntry(1));
+
+    document.getElementById('mobile-file-strip').addEventListener('click', (e) => {
+      const pill = e.target.closest('.strip-pill[data-entry-path]');
+      if (!pill) return;
+      loadArchiveEntryPeek(pill.dataset.jobUuid, pill.dataset.entryPath);
+    });
+
     document.getElementById('archive-job-list').addEventListener('click', (e) => {
       const entryBtn = e.target.closest('.archive-entry-btn[data-entry-path]');
       if (entryBtn) {
+        setArchiveDrawerOpen(false);
         loadArchiveEntryPeek(entryBtn.dataset.jobUuid, entryBtn.dataset.entryPath);
         return;
       }

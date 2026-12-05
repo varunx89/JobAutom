@@ -103,6 +103,9 @@ test('StatusServer: serves minimalistic HTML, masked /api/status, /api/jobs/:id 
   assert.ok(html.includes('Archives'));
   assert.ok(html.includes('data-scope="done"'));
   assert.ok(html.includes('data-window="5d"'));
+  assert.ok(html.includes('id="archive-sidebar"'));
+  assert.ok(html.includes('id="mobile-file-strip"'));
+  assert.ok(html.includes('id="open-archive-drawer"'));
 
   const statusRes = await fetch(baseUrl + '/api/status');
   assert.equal(statusRes.status, 200);
