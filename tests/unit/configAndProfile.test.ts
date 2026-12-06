@@ -55,7 +55,7 @@ test('Config: Deployment-neutral defaults and Env > jobautom.config.json > defau
   // 1. Neutral defaults when jobautom.config.json is absent
   const defaultsCfg = loadConfig();
   assert.equal(defaultsCfg.agy.launchAdapter, 'subprocess');
-  assert.equal(defaultsCfg.agy.submitTimeoutSec, 120);
+  assert.equal(defaultsCfg.agy.submitTimeoutSec, 240);
   assert.equal(defaultsCfg.agy.strictSubmissionBoundary, true);
   assert.equal(defaultsCfg.skills.agenticleafEndpoint, '');
   assert.equal(defaultsCfg.skills.browserCdpEndpoint, '');

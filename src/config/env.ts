@@ -238,8 +238,8 @@ export function loadConfig(overrides: DeepPartial<AppConfig> = {}): AppConfig {
         : (fileCfg.agy?.sessionTimeoutSec ?? 600),
     submitTimeoutSec:
       process.env.AGY_SUBMIT_TIMEOUT_SEC !== undefined
-        ? parseIntSafe(process.env.AGY_SUBMIT_TIMEOUT_SEC, 120)
-        : (fileCfg.agy?.submitTimeoutSec ?? 120),
+        ? parseIntSafe(process.env.AGY_SUBMIT_TIMEOUT_SEC, 240)
+        : (fileCfg.agy?.submitTimeoutSec ?? 240),
     strictSubmissionBoundary:
       process.env.AGY_STRICT_SUBMISSION_BOUNDARY !== undefined
         ? process.env.AGY_STRICT_SUBMISSION_BOUNDARY.toLowerCase() !== 'false'

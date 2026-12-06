@@ -182,13 +182,14 @@ Step 3: If working/resume.tex or working/main.tex exists, tailor bullet points u
 Step 4: Emit: ${tokenPrefix}[[JOB_PROGRESS: Tailoring resume and preparing application fields]]
 Step 5: Navigate to target URL via CDP tab isolation. Map candidate profile fields to discovered inputs. Upload resume PDF if requested. If an intermediate gate (such as an Email OTP / "Verify" button needed to unlock remaining fields or resume upload) or missing answer requires human action BEFORE final submission, trigger the OTP / verification step now during Step 5 and emit ${tokenPrefix}[[JOB_AWAITING_INPUT: <question summary>]] — NEVER defer multi-step form gates past Step 9 checkpoint approval.
 Step 6: Emit: ${tokenPrefix}[[JOB_PROGRESS: Mapping form fields and uploading resume]]
-Step 7: Capture full-page screenshot into artifacts/verification_fullpage.png.
+Step 7: Capture full-page screenshot into artifacts/verification_fullpage.png (use \`python3 ~/.gemini/config/skills/browser-daemon/scripts/browser_cdp.py screenshot <TAB_ID> --full-page --out artifacts/verification_fullpage.png\`).
 Step 8: Write JSON summary of filled values into artifacts/pre_submission_summary.json.
 Step 9: Emit checkpoint token: ${tokenPrefix}[[JOB_CHECKPOINT_VERIFICATION_REQUIRED]]
 Step 10: Await Solver authorization signal (APPROVE_SUBMISSION:<token>). Upon receiving it:
-  - Execute final form submission click.
-  - Verify confirmation receipt and capture artifacts/submission_receipt.png.
-  - Emit: ${tokenPrefix}[[JOB_COMPLETED_SUCCESSFULLY]]
+  - Click final Submit once, and wait for post-submit navigation/confirmation text (\`document.readyState === "complete"\`) to settle before taking a screenshot.
+  - Capture confirmation screenshot to artifacts/submission_receipt.png (with bounded connect/recv timeouts so CDP never hangs mid-navigation).
+  - Close ONLY the browser tab opened for this job (\`browser_cdp.py close <TAB_ID>\`).
+  - Verify artifacts/submission_receipt.png exists on disk, then emit: ${tokenPrefix}[[JOB_COMPLETED_SUCCESSFULLY]]
 
 If ANY unrecoverable error occurs, emit: ${tokenPrefix}[[FATAL_ERROR: <brief description>]]
 `;

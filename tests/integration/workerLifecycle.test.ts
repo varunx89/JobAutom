@@ -517,3 +517,85 @@ test('WorkerDaemon.handleAwaitingInput() during SUBMITTING escalates cleanly to 
   db.close();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 });
+
+test('WorkerDaemon.approveSubmission() writes artifacts/submission_receipt.png guidance cleanly without screenshots/ mismatch', async () => {
+  const db = new DatabaseSync(':memory:');
+  runMigrations(db);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'jobautom-resume-submit-'));
+  const tmpWorkspace = path.join(tmpRoot, 'workspaces');
+  const tmpArchive = path.join(tmpRoot, 'archives');
+  const tmpConfig = path.join(tmpRoot, 'config');
+  writeTempCandidateProfile(tmpConfig);
+
+  const config = loadConfig({
+    paths: {
+      workspaceRoot: tmpWorkspace,
+      archiveDir: tmpArchive,
+      configDir: tmpConfig,
+    } as any,
+    agy: {
+      launchAdapter: 'fake',
+      strictSubmissionBoundary: false,
+    } as any,
+    telemetry: {
+      provider: 'disabled',
+    } as any,
+  });
+
+  const repo = new QueueRepository(db);
+  const bot = createNoopBotClient();
+  const worker = new WorkerDaemon(db, config, new FakeAgyAdapter(), bot, bot);
+
+  repo.enqueue({
+    jobUuid: 'uuid-resume-submit-1',
+    telegramChatId: -1001,
+    telegramMessageId: 89,
+    telegramUserId: 9001,
+    dedupHash: 'dedup-resume-submit-1',
+    companyName: 'Mphasis',
+    roleTitle: 'SE Trainee',
+    channelType: 'GOOGLE_FORM',
+    canonicalPayloadJson: JSON.stringify({
+      job_uuid: 'uuid-resume-submit-1',
+      company_name: 'Mphasis',
+      role_title: 'SE Trainee',
+      channel_type: 'GOOGLE_FORM',
+      application_target: { web_url: 'https://docs.google.com/forms/d/e/123/viewform' },
+      provenance: { telegram_chat_id: -1001, telegram_message_id: 89, captured_at: new Date().toISOString() },
+    }),
+  });
+
+  const job = repo.dequeueNext(config.queue.workerInstanceId, 900)!;
+  const wsManager = (worker as any).workspaceManager;
+  const paths = wsManager.provisionWorkspace(
+    job.job_uuid,
+    JSON.parse(job.canonical_payload_json),
+    'Simple JD',
+    config.paths ? JSON.parse(fs.readFileSync(path.join(tmpConfig, 'candidate_profile.json'), 'utf8')) : {},
+    { job_uuid: job.job_uuid }
+  );
+  repo.transition(job.job_uuid, CanonicalState.RUNNING, 'WORKER', null);
+  repo.transition(job.job_uuid, CanonicalState.PAUSED_WAITING_VERIFICATION, 'WORKER', null, {
+    checkpointId: 'cp-rs-1',
+    approvalNonceHash: 'nonce-hash-rs-1',
+    approvalExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+  });
+
+  // Force resumeAgyTurn path by spying on resumeAgyTurn and keeping activeSession non-alive
+  let capturedPrompt = '';
+  (worker as any).resumeAgyTurn = async (_s: any, filename: string, promptContent: string) => {
+    assert.equal(filename, 'resume_submit.md');
+    capturedPrompt = promptContent;
+  };
+
+  await worker.approveSubmission(job.job_uuid, 501, 'cp-rs-1');
+  assert.ok(capturedPrompt.includes('artifacts/submission_receipt.png'));
+  assert.equal(capturedPrompt.includes('screenshots/submission_receipt.png'), false);
+  assert.ok(capturedPrompt.includes('browser_cdp.py close <TAB_ID>'));
+
+  await worker.stop();
+  db.close();
+  wsManager.cleanupWorkspace(job.job_uuid);
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+});

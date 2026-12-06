@@ -1719,7 +1719,18 @@ export class WorkerDaemon implements SolverWorkerBridge {
         session,
         `APPROVE_SUBMISSION:${submitToken}`,
         'resume_submit.md',
-        `[AUTHORIZATION GRANTED]\nA human administrator has authorized final submission.\nSubmit the prepared application NOW using authorization token APPROVE_SUBMISSION:${submitToken}, save screenshots/submission_receipt.png, and output:\n[JOB_EVENT:${session.sessionNonce}] [[JOB_COMPLETED_SUCCESSFULLY]]\n`
+        [
+          `[AUTHORIZATION GRANTED]`,
+          `A human administrator has authorized final submission (token: APPROVE_SUBMISSION:${submitToken}).`,
+          `Follow these exact steps cleanly without hanging:`,
+          `1. Check active CDP tabs (browser_cdp.py list). If your prepared tab disappeared BEFORE you clicked Submit, DO NOT spend submit budget re-filling the entire form — emit [JOB_EVENT:${session.sessionNonce}] [[JOB_AWAITING_INPUT: Prepared browser tab closed before final submit click]] immediately.`,
+          `2. Click final Submit once and wait until post-submit navigation/confirmation settles (e.g. "Your response has been recorded", "Application submitted", confirmation DOM, or document.readyState === "complete") before capturing a screenshot.`,
+          `3. Save the confirmation screenshot to artifacts/submission_receipt.png using bounded timeouts (prefer python3 ~/.gemini/config/skills/browser-daemon/scripts/browser_cdp.py screenshot <TAB_ID> --full-page --out artifacts/submission_receipt.png, or ensure any CDP helper sets explicit connect/recv timeouts so it cannot hang during navigation).`,
+          `4. Close ONLY the browser tab you opened for this job (browser_cdp.py close <TAB_ID>).`,
+          `5. Verify artifacts/submission_receipt.png exists on disk, then output:`,
+          `[JOB_EVENT:${session.sessionNonce}] [[JOB_COMPLETED_SUCCESSFULLY]]`,
+          ``,
+        ].join('\n')
       );
     } finally {
       session.resuming = false;
