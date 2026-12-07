@@ -63,6 +63,7 @@ export interface BuildPromptOptions {
   shortCode?: string | null;
   learnedAnswers?: string[];
   priorResolveGuidance?: string[];
+  priorErrorReason?: string | null;
 }
 
 export function buildSystemPrompt(
@@ -130,6 +131,11 @@ export function buildSystemPrompt(
       ? `\n## 4b. Previously Supplied /resolve Guidance for This Job\nApply all guidance below automatically:\n${priorGuidanceList.map((g, idx) => `${idx + 1}. ${g}`).join('\n')}\n`
       : '';
 
+  const safePriorError = sanitizeHeaderField(options.priorErrorReason);
+  const priorErrorBlock = safePriorError
+    ? `\n## 4c. Previous Attempt Diagnostic (Resolve & Avoid Repeating)\nA prior attempt on this job ended with: ${safePriorError}\nInspect any existing CDP tab for ${safeTargetUrl} first (or close stale duplicate tabs for this company if broken before opening a fresh tab) and ensure this issue is resolved cleanly.\n`
+    : '';
+
   return `# ${titleShortId} | ${titleCompany} — ${titleRole}
 
 ## AGY EXECUTION DIRECTIVE: AUTOMATED JOB APPLICATION
@@ -167,7 +173,7 @@ ${JSON.stringify(candidateProfile, null, 2)}
 ${roleOverrideBlock}${learnedAnswersBlock}
 ## 4. Candidate Special Instructions for This Application
 ${safeCustomNotes}
-${priorGuidanceBlock}${injectionAlertBlock}
+${priorGuidanceBlock}${priorErrorBlock}${injectionAlertBlock}
 ## 5. Untrusted Job Description Data Container
 <untrusted_job_description>
 <![CDATA[
@@ -186,10 +192,9 @@ Step 7: Capture full-page screenshot into artifacts/verification_fullpage.png (u
 Step 8: Write JSON summary of filled values into artifacts/pre_submission_summary.json.
 Step 9: Emit checkpoint token: ${tokenPrefix}[[JOB_CHECKPOINT_VERIFICATION_REQUIRED]]
 Step 10: Await Solver authorization signal (APPROVE_SUBMISSION:<token>). Upon receiving it:
-  - Click final Submit once, and wait for post-submit navigation/confirmation text (\`document.readyState === "complete"\`) to settle before taking a screenshot.
-  - Capture confirmation screenshot to artifacts/submission_receipt.png (with bounded connect/recv timeouts so CDP never hangs mid-navigation).
-  - Close ONLY the browser tab opened for this job (\`browser_cdp.py close <TAB_ID>\`).
-  - Verify artifacts/submission_receipt.png exists on disk, then emit: ${tokenPrefix}[[JOB_COMPLETED_SUCCESSFULLY]]
+  - Click final Submit once, and inspect whether the portal confirms submission or presents a post-click verification gate (e.g. Greenhouse 8-character Email Verification / Security Code).
+  - If an OTP / verification code is requested after clicking Submit, keep the browser tab OPEN and emit: ${tokenPrefix}[[JOB_AWAITING_INPUT: <exact OTP/code prompt>]].
+  - Otherwise wait for post-submit navigation/confirmation text (\`document.readyState === "complete"\`) to settle, capture artifacts/submission_receipt.png (with bounded connect/recv timeouts), close ONLY your tab (\`browser_cdp.py close <TAB_ID>\`), verify artifacts/submission_receipt.png exists, and emit: ${tokenPrefix}[[JOB_COMPLETED_SUCCESSFULLY]]
 
 If ANY unrecoverable error occurs, emit: ${tokenPrefix}[[FATAL_ERROR: <brief description>]]
 `;

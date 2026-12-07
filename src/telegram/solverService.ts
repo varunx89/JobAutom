@@ -487,7 +487,8 @@ export class SolverService {
           if (
             repliedJob &&
             (repliedJob.status === CanonicalState.AWAITING_INPUT ||
-              repliedJob.status === CanonicalState.PAUSED_WAITING_VERIFICATION)
+              repliedJob.status === CanonicalState.PAUSED_WAITING_VERIFICATION ||
+              repliedJob.status === CanonicalState.SUBMISSION_UNCERTAIN)
           ) {
             return this.executeResolve(
               repliedJob,
@@ -625,7 +626,14 @@ export class SolverService {
       return { handled: true, command, success: true };
     }
 
-    const argsTokens = parsedSlash.argsText ? parsedSlash.argsText.split(/\s+/).filter(Boolean) : [];
+    const rawTokens = parsedSlash.argsText ? parsedSlash.argsText.split(/\s+/).filter(Boolean) : [];
+    const confirmAbortFlag =
+      command === '/confirm_not_submitted' &&
+      rawTokens.some((tok) => tok.toLowerCase() === '--abort');
+    const argsTokens =
+      command === '/confirm_not_submitted'
+        ? rawTokens.filter((tok) => tok.toLowerCase() !== '--abort')
+        : rawTokens;
     const firstArg = argsTokens[0];
     const isStandardJobArg = Boolean(
       firstArg &&
@@ -752,7 +760,8 @@ export class SolverService {
         senderUsername,
         chatId,
         msg.message_id,
-        remainingArgs || undefined
+        remainingArgs || undefined,
+        confirmAbortFlag
       );
     }
 
@@ -1059,7 +1068,8 @@ export class SolverService {
     senderUsername: string,
     chatId: number,
     replyToMessageId?: number,
-    notes?: string
+    notes?: string,
+    forceAbort: boolean = false
   ): Promise<SolverCommandResult> {
     if (targetJob.status !== CanonicalState.SUBMISSION_UNCERTAIN) {
       await this.sendMessageWithReplyFallback(
@@ -1076,7 +1086,13 @@ export class SolverService {
       };
     }
 
-    const reason = notes || 'Admin confirmed external submission did not occur';
+    const abortRequested =
+      forceAbort || Boolean(notes && /(?:^|\s)--abort(?:\s|$)/i.test(notes));
+    const cleanedNotes = notes
+      ? notes.replace(/(?:^|\s)--abort(?=\s|$)/gi, ' ').trim()
+      : '';
+    const reason = cleanedNotes || 'Admin confirmed external submission did not occur';
+
     let updated: QueueJobRecord;
     try {
       updated = this.queueRepo.resolveUncertainOutcome({
@@ -1085,6 +1101,7 @@ export class SolverService {
         adminId: senderId,
         adminUsername: senderUsername,
         notes: reason,
+        retryIfPossible: !abortRequested,
       });
     } catch (err: any) {
       await this.sendMessageWithReplyFallback(
@@ -1101,11 +1118,21 @@ export class SolverService {
       };
     }
 
+    const tag = this.formatJobTag(updated);
+    if (updated.status === CanonicalState.QUEUED) {
+      await this.sendMessageWithReplyFallback(
+        chatId,
+        `🔄 <b>Confirmed Not Submitted — Resolving:</b> ${tag} (attempt ${updated.retry_count}/${updated.max_retries}) did not submit externally and has been re-queued to resolve &amp; retry.\nUse <code>/rejected ${tag}</code> or <code>/confirm_not_submitted --abort ${tag}</code> to abort permanently.`,
+        replyToMessageId
+      );
+      return { handled: true, command: '/confirm_not_submitted', jobUuid: updated.job_uuid, success: true };
+    }
+
     await this.archiveAbortedIfWorkspaceExists(updated, reason);
 
     await this.sendMessageWithReplyFallback(
       chatId,
-      `🚫 <b>Confirmed Not Submitted:</b> <code>#JOB-${escapeHtml(updated.job_uuid.slice(0, 8))}</code> transitioned to <code>ABORTED</code> and queue lock released.`,
+      `🚫 <b>Confirmed Not Submitted (Aborted):</b> ${tag} transitioned to <code>ABORTED</code> and queue lock released.`,
       replyToMessageId
     );
     return { handled: true, command: '/confirm_not_submitted', jobUuid: updated.job_uuid, success: true };
@@ -1130,9 +1157,9 @@ export class SolverService {
       const ref = this.formatJobTag(targetJob);
       const hint =
         targetJob.status === CanonicalState.SUBMISSION_UNCERTAIN
-          ? ` Use <code>/confirm_not_submitted ${ref}</code> (aborts &amp; unlocks queue) or <code>/confirm_submitted ${ref}</code>.`
+          ? ` Use <code>/confirm_not_submitted --abort ${ref}</code> (aborts), <code>/confirm_not_submitted ${ref}</code> (retries), or <code>/confirm_submitted ${ref}</code>.`
           : targetJob.status === CanonicalState.SUBMITTING
-            ? ` Run <code>/force_unlock --ack-uncertain</code> first, then <code>/confirm_not_submitted ${ref}</code>.`
+            ? ` Run <code>/force_unlock --ack-uncertain</code> first, then <code>/confirm_not_submitted --abort ${ref}</code>.`
             : '';
       await this.sendMessageWithReplyFallback(
         chatId,
@@ -1206,20 +1233,19 @@ export class SolverService {
   ): Promise<SolverCommandResult> {
     if (
       targetJob.status !== CanonicalState.PAUSED_WAITING_VERIFICATION &&
-      targetJob.status !== CanonicalState.AWAITING_INPUT
+      targetJob.status !== CanonicalState.AWAITING_INPUT &&
+      targetJob.status !== CanonicalState.SUBMISSION_UNCERTAIN
     ) {
       const ref = this.formatJobTag(targetJob);
       const hint =
         targetJob.status === CanonicalState.COMPLETING
           ? ' Use <code>/retry_archive</code> if archival failed.'
-          : targetJob.status === CanonicalState.SUBMISSION_UNCERTAIN
-            ? ` Use <code>/confirm_submitted ${ref}</code> or <code>/confirm_not_submitted ${ref}</code>.`
-            : targetJob.status === CanonicalState.SUBMITTING
-              ? ` Run <code>/force_unlock --ack-uncertain</code> if submission stalled, then confirm via <code>/confirm_submitted ${ref}</code> or <code>/confirm_not_submitted ${ref}</code>.`
-              : '';
+          : targetJob.status === CanonicalState.SUBMITTING
+            ? ` Run <code>/force_unlock --ack-uncertain</code> if submission stalled, then resolve or confirm via <code>/confirm_submitted ${ref}</code> or <code>/confirm_not_submitted ${ref}</code>.`
+            : '';
       await this.sendMessageWithReplyFallback(
         chatId,
-        `⚠️ Job is in state <code>${escapeHtml(targetJob.status)}</code>; <code>/resolve</code> is valid only in <code>PAUSED_WAITING_VERIFICATION</code> or <code>AWAITING_INPUT</code>.${hint}`,
+        `⚠️ Job is in state <code>${escapeHtml(targetJob.status)}</code>; <code>/resolve</code> is valid only in <code>PAUSED_WAITING_VERIFICATION</code>, <code>AWAITING_INPUT</code>, or <code>SUBMISSION_UNCERTAIN</code>.${hint}`,
         replyToMessageId
       );
       return {
@@ -1260,6 +1286,54 @@ export class SolverService {
         success: false,
         reason: 'Contradictory command token inside /resolve guidance',
       };
+    }
+
+    if (targetJob.status === CanonicalState.SUBMISSION_UNCERTAIN) {
+      let retried: QueueJobRecord;
+      try {
+        retried = this.queueRepo.resolveUncertainOutcome({
+          jobUuid: targetJob.job_uuid,
+          outcome: 'confirmed_not_submitted',
+          adminId: senderId,
+          adminUsername: senderUsername,
+          notes: trimmedNotes,
+          command: '/resolve',
+          retryIfPossible: true,
+          incrementRetry: false,
+          bypassRetryCap: true,
+        });
+      } catch (err: any) {
+        await this.sendMessageWithReplyFallback(
+          chatId,
+          `⚠️ <b>Resolve Failed:</b> ${escapeHtml(err?.message || String(err))}`,
+          replyToMessageId
+        );
+        return {
+          handled: true,
+          command: '/resolve',
+          jobUuid: targetJob.job_uuid,
+          success: false,
+          reason: err?.message || 'Resolve from SUBMISSION_UNCERTAIN failed',
+        };
+      }
+
+      const shortUuid = retried.job_uuid.slice(0, 8);
+      await this.sendMessageWithReplyFallback(
+        chatId,
+        `✏️ <b>Resolution Queued:</b> Guidance applied for ${this.formatJobTag(retried)}. Re-queued to resolve &amp; retry immediately with your instructions.`,
+        replyToMessageId,
+        {
+          inline_keyboard: [
+            [
+              {
+                text: '💾 Save Answers for Future Forms',
+                callback_data: `save_ans:${shortUuid}`,
+              },
+            ],
+          ],
+        }
+      );
+      return { handled: true, command: '/resolve', jobUuid: retried.job_uuid, success: true };
     }
 
     this.workerDaemon?.beginResuming?.(targetJob.job_uuid);

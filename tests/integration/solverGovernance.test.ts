@@ -810,3 +810,103 @@ test('SolverGovernance: 2-digit #01 UX, zero-command plain-text reply to INPUT R
     fs.rmSync(tmpCfgDir, { recursive: true, force: true });
   }
 });
+
+test('Solver Governance: SUBMISSION_UNCERTAIN retries first via /confirm_not_submitted & /resolve, and aborts on --abort or retry exhaustion', async () => {
+  const db = new DatabaseSync(':memory:');
+  runMigrations(db);
+  const repo = new QueueRepository(db);
+  const mockTransport = new MockSolverTransport();
+  const botClient = new TelegramBotClient('mock_token', mockTransport);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'jobautom-unc-retry-'));
+  try {
+    const config = loadConfig({
+      paths: { jobautomRoot: tmpRoot, workspaceRoot: path.join(tmpRoot, 'ws'), archiveDir: path.join(tmpRoot, 'arch') },
+      telegram: {
+        solverChatId: -1002,
+        adminUserIds: [777],
+        masterAdminUserIds: [777],
+      },
+    });
+    const solver = new SolverService(db, config, botClient);
+
+    const jobId = '44f11542-b1c0-4285-93e6-e5410770f66d';
+    repo.enqueue({
+      jobUuid: jobId,
+      telegramChatId: -1001,
+      telegramMessageId: 501,
+      telegramUserId: 777,
+      dedupHash: 'h-enterpret-retry',
+      companyName: 'Enterpret',
+      roleTitle: 'Software Engineering Intern',
+      channelType: 'ATS_GREENHOUSE',
+      canonicalPayloadJson: '{}',
+      maxRetries: 2,
+    });
+
+    // Cycle 1: SUBMISSION_UNCERTAIN -> /confirm_not_submitted -> QUEUED retry (NOT ABORTED!)
+    repo.dequeueNext('w1', 300);
+    repo.transition(jobId, CanonicalState.RUNNING, 'WORKER');
+    repo.setCheckpoint({ jobUuid: jobId, checkpointId: 'cp-ent-1', solverChatId: -1002 });
+    repo.authorizeAndStartSubmission({ jobUuid: jobId, checkpointId: 'cp-ent-1', approvedBy: 777 });
+    repo.markSubmissionUncertain({ jobUuid: jobId, reason: 'Submit timeout exceeded' });
+
+    const confirmRetryRes = await solver.handleSolverMessage({
+      message_id: 8001,
+      chat: { id: -1002, type: 'group' },
+      from: { id: 777, is_bot: false, first_name: 'Admin' },
+      date: Math.floor(Date.now() / 1000),
+      text: `/confirm_not_submitted #JOB-${jobId.slice(0, 8)}`,
+    });
+    assert.equal(confirmRetryRes.success, true);
+    const afterConfirm = repo.getByUuid(jobId)!;
+    assert.equal(afterConfirm.status, CanonicalState.QUEUED, '/confirm_not_submitted must re-queue when retries remain');
+    assert.equal(afterConfirm.retry_count, 1);
+    assert.equal(afterConfirm.submission_intent_at, null);
+
+    // Cycle 2: Worker picks up retry -> hits SUBMISSION_UNCERTAIN again -> admin replies plain-text guidance directly to card -> QUEUED + sticky guidance preserved
+    const dequeued2 = repo.dequeueNext('w1', 300);
+    assert.equal(dequeued2?.job_uuid, jobId);
+    repo.transition(jobId, CanonicalState.RUNNING, 'WORKER');
+    repo.setCheckpoint({ jobUuid: jobId, checkpointId: 'cp-ent-2', solverChatId: -1002 });
+    repo.authorizeAndStartSubmission({ jobUuid: jobId, checkpointId: 'cp-ent-2', approvedBy: 777 });
+    repo.markSubmissionUncertain({ jobUuid: jobId, reason: 'Greenhouse security code needed' });
+
+    const plainReplyRes = await solver.handleSolverMessage({
+      message_id: 8002,
+      chat: { id: -1002, type: 'group' },
+      from: { id: 777, is_bot: false, first_name: 'Admin' },
+      date: Math.floor(Date.now() / 1000),
+      text: 'Code is XK92LM81',
+      reply_to_message: {
+        message_id: 8000,
+        chat: { id: -1002, type: 'group' },
+        date: Math.floor(Date.now() / 1000),
+        text: `🚨 SUBMISSION OUTCOME UNCERTAIN: #JOB-${jobId.slice(0, 8)}`,
+      },
+    });
+    assert.equal(plainReplyRes.success, true);
+    const afterResolve = repo.getByUuid(jobId)!;
+    assert.equal(afterResolve.status, CanonicalState.QUEUED);
+    assert.deepEqual(repo.getResolveGuidanceHistory(jobId), ['Code is XK92LM81']);
+
+    // Cycle 3: Explicit /confirm_not_submitted --abort transitions directly to ABORTED
+    repo.dequeueNext('w1', 300);
+    repo.transition(jobId, CanonicalState.RUNNING, 'WORKER');
+    repo.setCheckpoint({ jobUuid: jobId, checkpointId: 'cp-ent-3', solverChatId: -1002 });
+    repo.authorizeAndStartSubmission({ jobUuid: jobId, checkpointId: 'cp-ent-3', approvedBy: 777 });
+    repo.markSubmissionUncertain({ jobUuid: jobId, reason: 'Closed portal' });
+
+    const abortFlagRes = await solver.handleSolverMessage({
+      message_id: 8003,
+      chat: { id: -1002, type: 'group' },
+      from: { id: 777, is_bot: false, first_name: 'Admin' },
+      date: Math.floor(Date.now() / 1000),
+      text: `/confirm_not_submitted --abort #JOB-${jobId.slice(0, 8)}`,
+    });
+    assert.equal(abortFlagRes.success, true);
+    assert.equal(repo.getByUuid(jobId)?.status, CanonicalState.ABORTED);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

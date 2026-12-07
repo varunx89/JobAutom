@@ -38,6 +38,7 @@ export const ALLOWED_TRANSITIONS: Record<QueueState, ReadonlySet<QueueState>> = 
 
   [CanonicalState.SUBMITTING]: new Set([
     CanonicalState.COMPLETING, // genuine submission confirmation received
+    CanonicalState.AWAITING_INPUT, // post-click OTP / security-code / human input challenge (e.g. Greenhouse email OTP)
     CanonicalState.SUBMISSION_UNCERTAIN, // crash, timeout, or ambiguous submit outcome
     CanonicalState.ABORTED, // explicit pre-submit fail-closed abort (never silent on uncertain)
   ]),
@@ -50,7 +51,8 @@ export const ALLOWED_TRANSITIONS: Record<QueueState, ReadonlySet<QueueState>> = 
 
   [CanonicalState.SUBMISSION_UNCERTAIN]: new Set([
     CanonicalState.COMPLETING, // admin confirmed external submission succeeded (/confirm_submitted)
-    CanonicalState.ABORTED, // admin confirmed external submission failed (/confirm_not_submitted)
+    CanonicalState.FAILED_RETRYABLE, // admin confirmed non-submission (/confirm_not_submitted retry or /resolve)
+    CanonicalState.ABORTED, // admin confirmed external submission failed (--abort / retries exhausted) or force_unlock
   ]),
 
   [CanonicalState.FAILED_RETRYABLE]: new Set([

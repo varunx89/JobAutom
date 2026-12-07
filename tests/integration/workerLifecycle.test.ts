@@ -440,7 +440,7 @@ test('WorkerDaemon.step() recovers orphaned SUBMITTING job with dead PID to SUBM
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 });
 
-test('WorkerDaemon.handleAwaitingInput() during SUBMITTING escalates cleanly to SUBMISSION_UNCERTAIN instead of stranding', async () => {
+test('WorkerDaemon.handleAwaitingInput() during SUBMITTING transitions cleanly to AWAITING_INPUT (OTP/security-code gate) while COMPLETING escalates to SUBMISSION_UNCERTAIN', async () => {
   const db = new DatabaseSync(':memory:');
   runMigrations(db);
 
@@ -478,9 +478,9 @@ test('WorkerDaemon.handleAwaitingInput() during SUBMITTING escalates cleanly to 
     telegramMessageId: 88,
     telegramUserId: 9001,
     dedupHash: 'dedup-sub-await-1',
-    companyName: 'Juspay',
-    roleTitle: 'SDE Intern',
-    channelType: 'URL_DIRECT',
+    companyName: 'Enterpret',
+    roleTitle: 'Software Engineering Intern',
+    channelType: 'ATS_GREENHOUSE',
     canonicalPayloadJson: '{}',
   });
 
@@ -500,18 +500,64 @@ test('WorkerDaemon.handleAwaitingInput() during SUBMITTING escalates cleanly to 
   });
 
   const job = repo.getByUuid('uuid-sub-await-1')!;
-  const fakeSession = {
+  const fakeSession: any = {
     job,
     paths: { logsDir: tmpRoot },
-    instance: { pid: null, isAlive: false },
+    instance: { pid: null, isAlive: true },
     leaseEpoch: job.lease_epoch,
+    submitting: true,
+    submitStartTime: Date.now(),
+    resuming: false,
   };
 
-  await (worker as any).handleAwaitingInput(fakeSession, 'Email OTP verification code sent');
+  await (worker as any).handleAwaitingInput(
+    fakeSession,
+    'Enter 8-character Greenhouse email verification code sent to varunchopra2003@gmail.com'
+  );
 
   const updated = repo.getByUuid('uuid-sub-await-1');
-  assert.equal(updated?.status, CanonicalState.SUBMISSION_UNCERTAIN);
-  assert.match(updated?.error_reason || '', /Email OTP verification code sent/);
+  assert.equal(updated?.status, CanonicalState.AWAITING_INPUT);
+  assert.equal(updated?.submission_intent_at, null);
+  assert.equal(updated?.checkpoint_id, null);
+  assert.match(updated?.resolution_notes || '', /8-character Greenhouse email verification code/);
+  assert.equal(fakeSession.submitting, false);
+  assert.equal(fakeSession.submitStartTime, null);
+
+  // Confirm COMPLETING still escalates fail-closed to SUBMISSION_UNCERTAIN
+  repo.enqueue({
+    jobUuid: 'uuid-comp-await-2',
+    telegramChatId: -1001,
+    telegramMessageId: 89,
+    telegramUserId: 9001,
+    dedupHash: 'dedup-comp-await-2',
+    companyName: 'CompCorp',
+    roleTitle: 'Backend Intern',
+    channelType: 'ATS_GREENHOUSE',
+    canonicalPayloadJson: '{}',
+  });
+  // Abort first job so we can test second job in COMPLETING
+  repo.transition('uuid-sub-await-1', CanonicalState.ABORTED, 'ADMIN', 501, 'Done with part 1');
+  repo.dequeueNext(config.queue.workerInstanceId, 900);
+  repo.transition('uuid-comp-await-2', CanonicalState.RUNNING, 'WORKER', null);
+  repo.transition('uuid-comp-await-2', CanonicalState.PAUSED_WAITING_VERIFICATION, 'WORKER', null, {
+    checkpointId: 'cp-comp-2',
+    approvalNonceHash: 'nonce-comp-2',
+    approvalExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+  });
+  repo.authorizeAndStartSubmission({
+    jobUuid: 'uuid-comp-await-2',
+    checkpointId: 'cp-comp-2',
+    approvalNonceHash: 'nonce-comp-2',
+    approvedBy: 501,
+    submissionBoundaryMode: 'enforced_token',
+  });
+  repo.confirmSubmissionResult({ jobUuid: 'uuid-comp-await-2', candidateFingerprint: 'fp-1' });
+  const compJob = repo.getByUuid('uuid-comp-await-2')!;
+  await (worker as any).handleAwaitingInput(
+    { job: compJob, paths: { logsDir: tmpRoot }, instance: { pid: null, isAlive: false }, leaseEpoch: compJob.lease_epoch },
+    'Unexpected late prompt during COMPLETING'
+  );
+  assert.equal(repo.getByUuid('uuid-comp-await-2')?.status, CanonicalState.SUBMISSION_UNCERTAIN);
 
   await worker.stop();
   db.close();

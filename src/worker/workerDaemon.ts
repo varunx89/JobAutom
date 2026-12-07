@@ -907,6 +907,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
           shortCode: job.short_code,
           learnedAnswers,
           priorResolveGuidance,
+          priorErrorReason: job.error_reason,
         }
       );
       fs.writeFileSync(paths.systemPromptPath, systemPrompt, { mode: 0o600 });
@@ -1452,10 +1453,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
     const solverChatId = this.config.telegram.solverChatId || null;
 
     const latest = this.queueRepo.getByUuid(job.job_uuid);
-    if (
-      latest &&
-      (latest.status === CanonicalState.SUBMITTING || latest.status === CanonicalState.COMPLETING)
-    ) {
+    if (latest && latest.status === CanonicalState.COMPLETING) {
       await this.handleSubmissionUncertain(
         latest,
         `Agent requested human input during ${latest.status}: ${reason}`
@@ -1463,10 +1461,15 @@ export class WorkerDaemon implements SolverWorkerBridge {
       return;
     }
 
+    const fromStatus =
+      latest?.status === CanonicalState.SUBMITTING
+        ? CanonicalState.SUBMITTING
+        : CanonicalState.RUNNING;
+
     try {
       this.queueRepo.transition({
         jobUuid: job.job_uuid,
-        fromStatus: CanonicalState.RUNNING,
+        fromStatus,
         toStatus: CanonicalState.AWAITING_INPUT,
         actor: 'WORKER',
         reason,
@@ -1475,6 +1478,17 @@ export class WorkerDaemon implements SolverWorkerBridge {
         patch: {
           solverChatId,
           notes: reason,
+          ...(fromStatus === CanonicalState.SUBMITTING
+            ? {
+                checkpointId: null,
+                approvalNonceHash: null,
+                approvalExpiresAt: null,
+                approvedBy: null,
+                approvedAt: null,
+                submissionIntentAt: null,
+                errorReason: null,
+              }
+            : {}),
         },
       });
     } catch (err) {
@@ -1484,6 +1498,9 @@ export class WorkerDaemon implements SolverWorkerBridge {
       return;
     }
 
+    session.submitting = false;
+    session.submitStartTime = null;
+    session.resuming = false;
     session.humanWaitStartTime = Date.now();
     this.triggerRemoteSyncHook('awaiting_input');
     const latestJob = this.queueRepo.getByUuid(job.job_uuid) ?? job;
@@ -1724,10 +1741,12 @@ export class WorkerDaemon implements SolverWorkerBridge {
           `A human administrator has authorized final submission (token: APPROVE_SUBMISSION:${submitToken}).`,
           `Follow these exact steps cleanly without hanging:`,
           `1. Check active CDP tabs (browser_cdp.py list). If your prepared tab disappeared BEFORE you clicked Submit, DO NOT spend submit budget re-filling the entire form — emit [JOB_EVENT:${session.sessionNonce}] [[JOB_AWAITING_INPUT: Prepared browser tab closed before final submit click]] immediately.`,
-          `2. Click final Submit once and wait until post-submit navigation/confirmation settles (e.g. "Your response has been recorded", "Application submitted", confirmation DOM, or document.readyState === "complete") before capturing a screenshot.`,
-          `3. Save the confirmation screenshot to artifacts/submission_receipt.png using bounded timeouts (prefer python3 ~/.gemini/config/skills/browser-daemon/scripts/browser_cdp.py screenshot <TAB_ID> --full-page --out artifacts/submission_receipt.png, or ensure any CDP helper sets explicit connect/recv timeouts so it cannot hang during navigation).`,
-          `4. Close ONLY the browser tab you opened for this job (browser_cdp.py close <TAB_ID>).`,
-          `5. Verify artifacts/submission_receipt.png exists on disk, then output:`,
+          `2. Click final Submit once and inspect the page response.`,
+          `3. If clicking Submit triggers an email OTP / 8-character Security Code (such as Greenhouse email verification) or a mandatory post-click validation blocker rather than confirming submission, DO NOT close the browser tab and DO NOT emit completion — emit [JOB_EVENT:${session.sessionNonce}] [[JOB_AWAITING_INPUT: <exact prompt including email/code needed>]] immediately so an operator can reply with the code in the live tab.`,
+          `4. Wait until post-submit navigation/confirmation settles (e.g. "Your response has been recorded", "Application submitted", confirmation DOM, or document.readyState === "complete") before capturing a screenshot.`,
+          `5. Save the confirmation screenshot to artifacts/submission_receipt.png using bounded timeouts (prefer python3 ~/.gemini/config/skills/browser-daemon/scripts/browser_cdp.py screenshot <TAB_ID> --full-page --out artifacts/submission_receipt.png, or ensure any CDP helper sets explicit connect/recv timeouts so it cannot hang during navigation).`,
+          `6. Close ONLY the browser tab you opened for this job (browser_cdp.py close <TAB_ID>).`,
+          `7. Verify artifacts/submission_receipt.png exists on disk, then output:`,
           `[JOB_EVENT:${session.sessionNonce}] [[JOB_COMPLETED_SUCCESSFULLY]]`,
           ``,
         ].join('\n')

@@ -1143,7 +1143,7 @@ test('[Simulated Contract] TC-26, AS-46..49, CONF-02: Crash/timeout during SUBMI
   await packager.packageAndVerifyArchive(repo.getByUuid(uuidA)!, pathsA, payloadA);
   assert.equal(repo.getByUuid(uuidA)?.status, CanonicalState.DONE);
 
-  // Case B: /confirm_not_submitted moves SUBMISSION_UNCERTAIN -> ABORTED + aborted/*_evidence.zip
+  // Case B: /confirm_not_submitted retries first when retries remain, then --abort transitions SUBMISSION_UNCERTAIN -> ABORTED + aborted/*_evidence.zip
   const uuidB = crypto.randomUUID();
   const payloadB = makeSampleCanonicalPayload(uuidB, 'UncertainAbortedCo', 'Backend Eng');
   repo.enqueue({
@@ -1172,7 +1172,7 @@ test('[Simulated Contract] TC-26, AS-46..49, CONF-02: Crash/timeout during SUBMI
   repo.authorizeAndStartSubmission({ jobUuid: uuidB, checkpointId: 'cp-unc-b', approvedBy: TEST_IDS.ADMIN_USER_1 });
   repo.markSubmissionUncertain({ jobUuid: uuidB, reason: 'Submit timeout exceeded' });
 
-  const confirmNotRes = await solver.handleSolverMessage(
+  const confirmRetryRes = await solver.handleSolverMessage(
     buildTelegramMessage({
       messageId: 836,
       chatId: TEST_IDS.SOLVER_CHAT_ID,
@@ -1180,7 +1180,31 @@ test('[Simulated Contract] TC-26, AS-46..49, CONF-02: Crash/timeout during SUBMI
       text: `/confirm_not_submitted #JOB-${uuidB.slice(0, 8)} Portal showed no application`,
     }) as unknown as TelegramMessage
   );
-  assert.equal(confirmNotRes.success, true, 'CONF-02: /confirm_not_submitted must transition SUBMISSION_UNCERTAIN -> ABORTED');
+  assert.equal(confirmRetryRes.success, true, 'First /confirm_not_submitted must re-queue for resolution/retry');
+  assert.equal(repo.getByUuid(uuidB)?.status, CanonicalState.QUEUED);
+  assert.equal(repo.getByUuid(uuidB)?.retry_count, 1);
+
+  repo.dequeueNext('worker-2', 60);
+  repo.transition({ jobUuid: uuidB, fromStatus: CanonicalState.PREPARING, toStatus: CanonicalState.RUNNING, actor: 'WORKER' });
+  repo.transition({
+    jobUuid: uuidB,
+    fromStatus: CanonicalState.RUNNING,
+    toStatus: CanonicalState.PAUSED_WAITING_VERIFICATION,
+    actor: 'WORKER',
+    patch: { workspaceDir: pathsB.workspaceDir, checkpointId: 'cp-unc-b2' },
+  });
+  repo.authorizeAndStartSubmission({ jobUuid: uuidB, checkpointId: 'cp-unc-b2', approvedBy: TEST_IDS.ADMIN_USER_1 });
+  repo.markSubmissionUncertain({ jobUuid: uuidB, reason: 'Submit timeout exceeded again' });
+
+  const confirmNotRes = await solver.handleSolverMessage(
+    buildTelegramMessage({
+      messageId: 837,
+      chatId: TEST_IDS.SOLVER_CHAT_ID,
+      userId: TEST_IDS.ADMIN_USER_1,
+      text: `/confirm_not_submitted --abort #JOB-${uuidB.slice(0, 8)} Portal showed no application`,
+    }) as unknown as TelegramMessage
+  );
+  assert.equal(confirmNotRes.success, true, 'CONF-02: /confirm_not_submitted --abort must transition SUBMISSION_UNCERTAIN -> ABORTED');
   assert.equal(repo.getByUuid(uuidB)?.status, CanonicalState.ABORTED);
 
   const abortedDir = path.join(env.archiveDir, 'aborted');

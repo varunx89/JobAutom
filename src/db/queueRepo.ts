@@ -265,6 +265,10 @@ export interface ResolveUncertainParams {
   notes?: string;
   candidateFingerprint?: string;
   archiveSha256?: string | null;
+  command?: string;
+  retryIfPossible?: boolean;
+  incrementRetry?: boolean;
+  bypassRetryCap?: boolean;
 }
 
 export interface CancelJobParams {
@@ -1240,7 +1244,9 @@ export class QueueRepository {
   /**
    * Resolves a SUBMISSION_UNCERTAIN job via explicit human verification:
    * - 'confirmed_submitted' | 'SUBMITTED' -> COMPLETING + submission_confirmed_at + submission_ledger
-   * - 'confirmed_not_submitted' | 'NOT_SUBMITTED' -> ABORTED
+   * - 'confirmed_not_submitted' | 'NOT_SUBMITTED' ->
+   *     when retryIfPossible && (bypassRetryCap || retry_count < max_retries): FAILED_RETRYABLE -> QUEUED
+   *     otherwise -> ABORTED
    */
   resolveUncertainOutcome(params: ResolveUncertainParams): QueueJobRecord {
     return this.withImmediateTx(() => {
@@ -1256,7 +1262,7 @@ export class QueueRepository {
           operatorId: params.adminId,
           reason: params.notes ?? 'Admin confirmed external submission succeeded',
           patch: {
-            command: '/confirm_submitted',
+            command: params.command ?? '/confirm_submitted',
             adminUsername: params.adminUsername,
             submissionConfirmed: true,
             notes: params.notes ?? 'Admin confirmed external submission succeeded',
@@ -1273,6 +1279,62 @@ export class QueueRepository {
         return updated;
       }
 
+      const currentJob = this._getByUuidInTx(params.jobUuid);
+      if (!currentJob) {
+        throw new Error(`Job not found: ${params.jobUuid}`);
+      }
+
+      const canRetry =
+        Boolean(params.retryIfPossible) &&
+        (Boolean(params.bypassRetryCap) || currentJob.retry_count < currentJob.max_retries);
+
+      if (canRetry) {
+        const diagNotes =
+          params.notes?.trim() ||
+          currentJob.error_reason ||
+          'Admin confirmed external submission did not occur';
+
+        const failedJob = this._transitionInTx({
+          jobUuid: params.jobUuid,
+          fromStatus: CanonicalState.SUBMISSION_UNCERTAIN,
+          toStatus: CanonicalState.FAILED_RETRYABLE,
+          actor: 'ADMIN',
+          operatorId: params.adminId,
+          reason: diagNotes,
+          patch: {
+            command: params.command ?? '/confirm_not_submitted',
+            adminUsername: params.adminUsername,
+            checkpointId: null,
+            approvalNonceHash: null,
+            approvalExpiresAt: null,
+            approvedBy: null,
+            approvedAt: null,
+            submissionIntentAt: null,
+            errorReason: diagNotes,
+            notes: diagNotes,
+          },
+        });
+
+        const nowRow = this.db
+          .prepare("SELECT datetime('now') as ts")
+          .get() as { ts: string };
+
+        return this._transitionInTx({
+          jobUuid: failedJob.job_uuid,
+          fromStatus: CanonicalState.FAILED_RETRYABLE,
+          toStatus: CanonicalState.QUEUED,
+          actor: 'ADMIN',
+          operatorId: params.adminId,
+          reason: 'Re-queued after confirmed non-submission to resolve & retry first',
+          patch: {
+            ...(params.incrementRetry !== false ? { retryCountIncrement: true } : {}),
+            nextAttemptAt: nowRow.ts,
+            errorReason: diagNotes,
+            notes: diagNotes,
+          },
+        });
+      }
+
       return this._transitionInTx({
         jobUuid: params.jobUuid,
         fromStatus: CanonicalState.SUBMISSION_UNCERTAIN,
@@ -1281,7 +1343,7 @@ export class QueueRepository {
         operatorId: params.adminId,
         reason: params.notes ?? 'Admin confirmed external submission did not occur',
         patch: {
-          command: '/confirm_not_submitted',
+          command: params.command ?? '/confirm_not_submitted',
           adminUsername: params.adminUsername,
           errorReason: params.notes ?? 'Confirmed not submitted',
           notes: params.notes ?? 'Admin confirmed external submission did not occur',
@@ -1758,7 +1820,7 @@ export class QueueRepository {
     const rows = this.db
       .prepare(
         `SELECT event_data_json FROM audit_events
-         WHERE job_uuid = ? AND triggered_by = 'ADMIN' AND to_state = 'RUNNING'
+         WHERE job_uuid = ? AND triggered_by = 'ADMIN' AND to_state IN ('RUNNING', 'FAILED_RETRYABLE', 'QUEUED')
          ORDER BY event_id ASC`
       )
       .all(jobUuid) as Array<{ event_data_json: string | null }>;

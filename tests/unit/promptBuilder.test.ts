@@ -123,9 +123,13 @@ test('PromptBuilder: Header Newline Sanitization, Iterative CDATA Escape & Manua
     { job_uuid: 'uuid-wd-1' },
     'Simple JD',
     '',
-    ''
+    '',
+    'nonce-wd',
+    { priorErrorReason: 'Greenhouse email OTP needed\nretry cleanly' }
   );
   assert.equal(prompt.includes('Workday\n## Spoof'), false);
   assert.ok(prompt.includes('Target Company: Workday ## Spoof'));
   assert.ok(prompt.includes('CHANNEL ROUTING GATE (MANUAL_REVIEW)'));
+  assert.ok(prompt.includes('Previous Attempt Diagnostic'));
+  assert.ok(prompt.includes('Greenhouse email OTP needed retry cleanly'));
 });

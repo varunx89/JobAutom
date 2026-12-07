@@ -436,7 +436,8 @@ export function formatUncertainSubmissionCard(
     ``,
     `⚠️ The queue is paused until an administrator verifies on the portal whether the submission went through:`,
     `• <code>/confirm_submitted #JOB-${safeShort}</code> — External application WAS submitted`,
-    `• <code>/confirm_not_submitted #JOB-${safeShort}</code> — External application was NOT submitted`,
+    `• <code>/confirm_not_submitted #JOB-${safeShort}</code> — Not submitted; re-queue to resolve &amp; retry (use <code>--abort</code> to abort)`,
+    `• <code>/resolve #JOB-${safeShort} &lt;instructions&gt;</code> — Provide fix/OTP guidance and retry immediately`,
   ].join('\n');
 
   const keyboard: InlineKeyboardMarkup = {
@@ -447,7 +448,7 @@ export function formatUncertainSubmissionCard(
           callback_data: clampCallbackData(`confirm_submitted:${shortUuid}`),
         },
         {
-          text: '🚫 Confirm Not Submitted',
+          text: '🔄 Not Submitted (Retry)',
           callback_data: clampCallbackData(`confirm_not_submitted:${shortUuid}`),
         },
       ],
