@@ -314,7 +314,7 @@ test('AntigravityServerAdapter: Isolated StartCascade, model resolution, env fil
   const inst2 = await adapter.spawnSession({
     executablePath: 'unused',
     workspaceDir: tmpWs,
-    modelTier: 'flash',
+    modelTier: 'gemini-4-hydrogen-medium',
     promptFilePath: turn2Prompt,
     sessionTimeoutSec: 30,
     extraFlags: ['--conversation', convId],
@@ -334,6 +334,9 @@ test('AntigravityServerAdapter: Isolated StartCascade, model resolution, env fil
   assert.deepEqual(events2, ['COMPLETED']);
   assert.equal(mock.requests.filter((r) => r.method === 'StartCascade').length, 1);
   assert.equal(mock.requests.filter((r) => r.method === 'HandleCascadeUserInteraction').length, 1);
+  const sendReqs = mock.requests.filter((r) => r.method === 'SendUserCascadeMessage');
+  assert.equal(sendReqs.length, 2);
+  assert.deepEqual(sendReqs[1].body.cascadeConfig.plannerConfig.requestedModel, { model: 'MODEL_PLACEHOLDER_M526' });
 });
 
 test('AntigravityServerAdapter: terminate() invokes CancelCascadeInvocation without OS kill', async (t) => {

@@ -455,9 +455,11 @@ export class AntigravityServerAdapter implements AgySessionAdapter {
       );
     }
 
-    const norm = lower.replace(/[_-]+/g, ' ');
+    const normalizeModelText = (val: string) =>
+      val.toLowerCase().replace(/[()_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+    const norm = normalizeModelText(lower);
     const exactMatch = clientModels.find((m) =>
-      (m.label ?? '').toLowerCase().replace(/[()_-]+/g, ' ').includes(norm)
+      normalizeModelText(m.label ?? '').includes(norm)
     );
     if (exactMatch?.modelOrAlias) {
       return exactMatch.modelOrAlias;
@@ -475,7 +477,7 @@ export class AntigravityServerAdapter implements AgySessionAdapter {
     const needles = tierMatchers[lower] ?? [norm];
     for (const needle of needles) {
       const match = clientModels.find((m) =>
-        (m.label ?? '').toLowerCase().includes(needle)
+        normalizeModelText(m.label ?? '').includes(needle)
       );
       if (match?.modelOrAlias) {
         return match.modelOrAlias;
