@@ -267,9 +267,17 @@ export function loadConfig(overrides: DeepPartial<AppConfig> = {}): AppConfig {
       process.env.ANTIGRAVITY_CASCADE_SOURCE !== undefined
         ? process.env.ANTIGRAVITY_CASCADE_SOURCE.trim() || undefined
         : (fileCfg.agy?.cascadeSource?.trim() || undefined),
+    projectId:
+      process.env.ANTIGRAVITY_SERVER_PROJECT_ID !== undefined
+        ? process.env.ANTIGRAVITY_SERVER_PROJECT_ID.trim() || undefined
+        : (fileCfg.agy?.projectId?.trim() || undefined),
+    projectName:
+      process.env.ANTIGRAVITY_SERVER_PROJECT_NAME !== undefined
+        ? process.env.ANTIGRAVITY_SERVER_PROJECT_NAME.trim() || undefined
+        : (fileCfg.agy?.projectName?.trim() || undefined),
     pollIntervalMs:
       process.env.ANTIGRAVITY_POLL_INTERVAL_MS !== undefined
-        ? parseIntSafe(process.env.ANTIGRAVITY_POLL_INTERVAL_MS, 500)
+        ? parseIntSafe(process.env.ANTIGRAVITY_POLL_INTERVAL_MS, 750)
         : fileCfg.agy?.pollIntervalMs,
   };
 

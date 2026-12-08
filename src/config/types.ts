@@ -48,6 +48,8 @@ export interface AgyCliConfig {
   serverAddress?: string;
   csrfToken?: string;
   cascadeSource?: string;
+  projectId?: string;
+  projectName?: string;
   pollIntervalMs?: number;
 }
 

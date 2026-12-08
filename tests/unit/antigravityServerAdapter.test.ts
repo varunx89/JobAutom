@@ -73,12 +73,42 @@ function createMockLanguageServer() {
         return;
       }
 
+      if (method === 'ListProjects') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            projectIds: ['outside-of-project', 'proj-tg-1', 'default-cli-project'],
+          })
+        );
+        return;
+      }
+
+      if (method === 'ReadProject') {
+        const names: Record<string, string> = {
+          'proj-tg-1': 'TgTracker',
+          'default-cli-project': 'JobAutom',
+        };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ project: { id: body.id, name: names[body.id] || body.id } }));
+        return;
+      }
+
       if (method === 'StartCascade') {
         counter++;
         const cascadeId = `cascade-mock-${counter}`;
         cascades.set(cascadeId, { status: 'CASCADE_RUN_STATUS_IDLE', steps: [] });
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ cascadeId }));
+        return;
+      }
+
+      if (method === 'GetAllCascadeTrajectories') {
+        const trajectorySummaries: Record<string, { status: string; stepCount: number }> = {};
+        for (const [cid, st] of cascades.entries()) {
+          trajectorySummaries[cid] = { status: st.status, stepCount: st.steps.length };
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ trajectorySummaries }));
         return;
       }
 
@@ -296,6 +326,12 @@ test('AntigravityServerAdapter: Isolated StartCascade, model resolution, env fil
   const startReq = mock.requests.find((r) => r.method === 'StartCascade');
   assert.ok(startReq);
   assert.deepEqual(startReq.body.workspaceUris, [`file://${path.resolve(tmpWs)}`]);
+  assert.deepEqual(startReq.body.projectEnvConfig, { projectId: 'default-cli-project' });
+  assert.equal(startReq.body.interactionMode, 'INTERACTION_MODE_NON_INTERACTIVE');
+  assert.ok(
+    mock.requests.some((r) => r.method === 'GetAllCascadeTrajectories'),
+    'Poll loop should prefer lightweight GetAllCascadeTrajectories summary endpoint'
+  );
 
   const sendReq1 = mock.requests.find((r) => r.method === 'SendUserCascadeMessage');
   assert.ok(sendReq1);

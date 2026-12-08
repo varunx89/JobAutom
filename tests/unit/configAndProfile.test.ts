@@ -47,6 +47,8 @@ test('Config: Deployment-neutral defaults and Env > jobautom.config.json > defau
     ANTIGRAVITY_SERVER_ADDRESS: undefined,
     ANTIGRAVITY_SERVER_CSRF_TOKEN: undefined,
     ANTIGRAVITY_CASCADE_SOURCE: undefined,
+    ANTIGRAVITY_SERVER_PROJECT_ID: undefined,
+    ANTIGRAVITY_SERVER_PROJECT_NAME: undefined,
     ANTIGRAVITY_POLL_INTERVAL_MS: undefined,
     AGENTICLEAF_ENDPOINT: undefined,
     BROWSER_CDP_ENDPOINT: undefined,
@@ -376,6 +378,8 @@ test('Config: Parses Antigravity Desktop server env overrides (desktop_server, d
     ANTIGRAVITY_SERVER_ADDRESS: '127.0.0.1:43210',
     ANTIGRAVITY_SERVER_CSRF_TOKEN: 'tok-xyz',
     ANTIGRAVITY_CASCADE_SOURCE: 'CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT',
+    ANTIGRAVITY_SERVER_PROJECT_ID: 'default-cli-project',
+    ANTIGRAVITY_SERVER_PROJECT_NAME: 'JobAutom',
     ANTIGRAVITY_POLL_INTERVAL_MS: '250',
   });
 
@@ -385,5 +389,7 @@ test('Config: Parses Antigravity Desktop server env overrides (desktop_server, d
   assert.equal(cfg.agy.serverAddress, '127.0.0.1:43210');
   assert.equal(cfg.agy.csrfToken, 'tok-xyz');
   assert.equal(cfg.agy.cascadeSource, 'CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT');
+  assert.equal(cfg.agy.projectId, 'default-cli-project');
+  assert.equal(cfg.agy.projectName, 'JobAutom');
   assert.equal(cfg.agy.pollIntervalMs, 250);
 });

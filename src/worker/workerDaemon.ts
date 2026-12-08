@@ -184,6 +184,8 @@ export class WorkerDaemon implements SolverWorkerBridge {
         serverAddress: config.agy.serverAddress,
         csrfToken: config.agy.csrfToken,
         cascadeSource: config.agy.cascadeSource,
+        projectId: config.agy.projectId,
+        projectName: config.agy.projectName,
         pollIntervalMs: config.agy.pollIntervalMs,
       });
     } else {

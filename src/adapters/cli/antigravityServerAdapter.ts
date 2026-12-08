@@ -15,6 +15,8 @@ export interface AntigravityServerAdapterOptions {
   serverAddress?: string;
   csrfToken?: string;
   cascadeSource?: string;
+  projectId?: string;
+  projectName?: string;
   pollIntervalMs?: number;
 }
 
@@ -73,7 +75,7 @@ interface TrajectoryStep {
 }
 
 const DEFAULT_DAEMON_DIR = path.join(os.homedir(), '.gemini', 'antigravity', 'daemon');
-const DEFAULT_POLL_INTERVAL_MS = 500;
+const DEFAULT_POLL_INTERVAL_MS = 750;
 const LS_SERVICE = 'exa.language_server_pb.LanguageServerService';
 
 /**
@@ -490,6 +492,75 @@ export class AntigravityServerAdapter implements AgySessionAdapter {
     );
   }
 
+  private async resolveProjectId(conn: DiscoveredDaemon): Promise<string | undefined> {
+    if (this.options.projectId?.trim()) {
+      return this.options.projectId.trim();
+    }
+
+    const desiredName = (this.options.projectName?.trim() || 'JobAutom').toLowerCase();
+    try {
+      const listed = await this.callRpc<{ projectIds?: string[] }>(conn, 'ListProjects', {}, 3_000);
+      const projectIds = Array.isArray(listed.projectIds) ? listed.projectIds : [];
+      if (projectIds.length === 0) return undefined;
+
+      // Fast path when targeting the default JobAutom CLI project
+      if (desiredName === 'jobautom' && projectIds.includes('default-cli-project')) {
+        return 'default-cli-project';
+      }
+
+      for (const pid of projectIds) {
+        if (!pid || pid === 'outside-of-project') continue;
+        try {
+          const read = await this.callRpc<{ project?: { id?: string; name?: string } }>(
+            conn,
+            'ReadProject',
+            { id: pid },
+            3_000
+          );
+          if (read.project?.name?.trim().toLowerCase() === desiredName) {
+            return read.project.id || pid;
+          }
+        } catch {
+          // ignore unreadable project
+        }
+      }
+
+      if (projectIds.includes('default-cli-project')) {
+        return 'default-cli-project';
+      }
+    } catch {
+      // Optional on mocks or servers without ListProjects
+    }
+    return undefined;
+  }
+
+  private async fetchRunSummary(
+    conn: DiscoveredDaemon,
+    cascadeId: string
+  ): Promise<{ status?: string; numTotalSteps?: number }> {
+    try {
+      const all = await this.callRpc<{
+        trajectorySummaries?: Record<string, { status?: string; stepCount?: number }>;
+      }>(conn, 'GetAllCascadeTrajectories', {}, 10_000);
+      const summary = all?.trajectorySummaries?.[cascadeId];
+      if (summary) {
+        return {
+          status: summary.status,
+          numTotalSteps: typeof summary.stepCount === 'number' ? summary.stepCount : 0,
+        };
+      }
+    } catch {
+      // Fallback to single-trajectory RPC if GetAllCascadeTrajectories is unavailable
+    }
+
+    return await this.callRpc<{ status?: string; numTotalSteps?: number }>(
+      conn,
+      'GetCascadeTrajectory',
+      { cascadeId },
+      20_000
+    );
+  }
+
   private buildCascadeConfig(
     requestedModel: Record<string, unknown>,
     sanitizedEnv: Record<string, string>
@@ -541,12 +612,15 @@ export class AntigravityServerAdapter implements AgySessionAdapter {
       initialStepCount = typeof existing.numTotalSteps === 'number' ? existing.numTotalSteps : 0;
     } else {
       const resolvedWs = path.resolve(config.workspaceDir);
+      const resolvedProjectId = await this.resolveProjectId(conn);
       const started = await this.callRpc<{ cascadeId?: string }>(
         conn,
         'StartCascade',
         {
           source: this.options.cascadeSource || 'CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT',
           workspaceUris: [`file://${resolvedWs}`],
+          interactionMode: 'INTERACTION_MODE_NON_INTERACTIVE',
+          ...(resolvedProjectId ? { projectEnvConfig: { projectId: resolvedProjectId } } : {}),
         },
         15_000
       );
@@ -694,7 +768,7 @@ export class AntigravityServerAdapter implements AgySessionAdapter {
         conn,
         'GetCascadeTrajectorySteps',
         { cascadeId, stepOffset: stepCursor },
-        10_000
+        20_000
       );
       const steps = Array.isArray(stepsRes.steps) ? stepsRes.steps : [];
       for (let offset = 0; offset < steps.length; offset++) {
@@ -777,12 +851,7 @@ export class AntigravityServerAdapter implements AgySessionAdapter {
       try {
         let traj: { status?: string; numTotalSteps?: number };
         try {
-          traj = await this.callRpc<{ status?: string; numTotalSteps?: number }>(
-            conn,
-            'GetCascadeTrajectory',
-            { cascadeId },
-            10_000
-          );
+          traj = await this.fetchRunSummary(conn, cascadeId);
           consecutivePollErrors = 0;
         } catch (err: any) {
           consecutivePollErrors++;
@@ -790,7 +859,7 @@ export class AntigravityServerAdapter implements AgySessionAdapter {
           if (consecutivePollErrors === 1) {
             conn = await this.discoverDaemon().catch(() => conn);
           }
-          if (consecutivePollErrors >= 3) {
+          if (consecutivePollErrors >= 5) {
             emitStderr(`[antigravity-server] Poll error: ${err?.message ?? err}\n`);
             emitExitOnce(1, null);
             return;
