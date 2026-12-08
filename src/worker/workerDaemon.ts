@@ -12,6 +12,7 @@ import { computeProfileFingerprint, loadCandidateProfile, verifyFactualIntegrity
 import { loadLearnedAnswers } from '../domain/learnedAnswers.ts';
 import { sanitizeNameForFilename } from '../domain/payload.ts';
 import { CanonicalState } from '../domain/states.ts';
+import { AntigravityServerAdapter } from '../adapters/cli/antigravityServerAdapter.ts';
 import { SubprocessAgyAdapter } from '../adapters/cli/agyAdapter.ts';
 import { FakeAgyAdapter } from '../adapters/cli/fakeAgyAdapter.ts';
 import { getProcessTreeRssMb, isPidAlive, terminateProcessTree } from '../adapters/cli/processTree.ts';
@@ -177,6 +178,14 @@ export class WorkerDaemon implements SolverWorkerBridge {
       this.cliAdapter = cliAdapter;
     } else if (config.agy.launchAdapter === 'fake') {
       this.cliAdapter = new FakeAgyAdapter();
+    } else if (config.agy.launchAdapter === 'desktop_server' || config.agy.launchAdapter === 'ipc') {
+      this.cliAdapter = new AntigravityServerAdapter({
+        daemonDir: config.agy.daemonDir,
+        serverAddress: config.agy.serverAddress,
+        csrfToken: config.agy.csrfToken,
+        cascadeSource: config.agy.cascadeSource,
+        pollIntervalMs: config.agy.pollIntervalMs,
+      });
     } else {
       this.cliAdapter = new SubprocessAgyAdapter();
     }
@@ -245,6 +254,22 @@ export class WorkerDaemon implements SolverWorkerBridge {
 
     for (const pid of recovery.orphanPids) {
       await terminateProcessTree(pid, 'SIGKILL').catch(() => {});
+    }
+
+    if (this.cliAdapter.cancelConversation) {
+      for (const job of recovery.reclaimedJobs) {
+        const convFile = path.join(this.workspaceManager.getWorkspacePaths(job.job_uuid).agyDir, 'conversation_id');
+        try {
+          if (fs.existsSync(convFile)) {
+            const convId = fs.readFileSync(convFile, 'utf8').trim();
+            if (convId) {
+              await this.cliAdapter.cancelConversation(convId).catch(() => {});
+            }
+          }
+        } catch {
+          // Best-effort cancellation
+        }
+      }
     }
 
     for (const job of recovery.reclaimedJobs) {
@@ -948,15 +973,18 @@ export class WorkerDaemon implements SolverWorkerBridge {
         },
       });
 
-      // Persist child PID in worker_pid for boot crash orphan reconciliation if real OS PID
-      if (instance.pid && Number.isInteger(instance.pid) && instance.pid > 0 && instance.pid !== process.pid) {
-        try {
-          this.db
-            .prepare('UPDATE queue_jobs SET worker_pid = ? WHERE job_uuid = ? AND lease_epoch = ?')
-            .run(instance.pid, job.job_uuid, leaseEpoch);
-        } catch {
-          // Best-effort
-        }
+      // Persist child PID in worker_pid for boot crash orphan reconciliation if real OS PID;
+      // clear to NULL when adapter manages an out-of-process RPC session without a child PID.
+      const trackedWorkerPid =
+        instance.pid && Number.isInteger(instance.pid) && instance.pid > 0 && instance.pid !== process.pid
+          ? instance.pid
+          : null;
+      try {
+        this.db
+          .prepare('UPDATE queue_jobs SET worker_pid = ? WHERE job_uuid = ? AND lease_epoch = ?')
+          .run(trackedWorkerPid, job.job_uuid, leaseEpoch);
+      } catch {
+        // Best-effort
       }
 
       const session: ActiveSession = {
@@ -1048,12 +1076,24 @@ export class WorkerDaemon implements SolverWorkerBridge {
       async terminate() {},
     };
 
+    const convFile = path.join(paths.agyDir, 'conversation_id');
+    let persistedConversationId: string | undefined;
+    try {
+      if (fs.existsSync(convFile)) {
+        const rawConv = fs.readFileSync(convFile, 'utf8').trim();
+        if (rawConv) persistedConversationId = rawConv;
+      }
+    } catch {
+      // Best-effort
+    }
+
     const recovered: ActiveSession = {
       job,
       leaseEpoch: job.lease_epoch,
       instance: deadPlaceholder,
       paths,
       sessionNonce,
+      conversationId: persistedConversationId,
       resuming: false,
       startTime: Date.now(),
       submitStartTime: null,
@@ -1125,14 +1165,16 @@ export class WorkerDaemon implements SolverWorkerBridge {
     session.instance = instance;
     session.closeStreams = closeStreams;
 
-    if (instance.pid && Number.isInteger(instance.pid) && instance.pid > 0 && instance.pid !== process.pid) {
-      try {
-        this.db
-          .prepare('UPDATE queue_jobs SET worker_pid = ? WHERE job_uuid = ? AND lease_epoch = ?')
-          .run(instance.pid, session.job.job_uuid, session.leaseEpoch);
-      } catch {
-        // Best-effort
-      }
+    const trackedWorkerPid =
+      instance.pid && Number.isInteger(instance.pid) && instance.pid > 0 && instance.pid !== process.pid
+        ? instance.pid
+        : null;
+    try {
+      this.db
+        .prepare('UPDATE queue_jobs SET worker_pid = ? WHERE job_uuid = ? AND lease_epoch = ?')
+        .run(trackedWorkerPid, session.job.job_uuid, session.leaseEpoch);
+    } catch {
+      // Best-effort
     }
 
     this.attachSessionMonitoring(
@@ -1225,9 +1267,22 @@ export class WorkerDaemon implements SolverWorkerBridge {
         return false;
       };
 
-      parser.on('conversation_id', (convId: string) => {
+      const persistConversationId = (convId: string) => {
+        if (!convId) return;
         session.conversationId = convId;
-      });
+        try {
+          fs.mkdirSync(session.paths.agyDir, { recursive: true, mode: 0o700 });
+          fs.writeFileSync(path.join(session.paths.agyDir, 'conversation_id'), convId, { mode: 0o600 });
+        } catch {
+          // Best-effort
+        }
+      };
+
+      if (instance.conversationId) {
+        persistConversationId(instance.conversationId);
+      }
+
+      parser.on('conversation_id', persistConversationId);
 
       parser.on('stream_error', (errMsg: string) => {
         console.error(`[worker] stream_error for ${job.job_uuid}: ${scrubSecrets(errMsg)}`);

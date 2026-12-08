@@ -251,6 +251,26 @@ export function loadConfig(overrides: DeepPartial<AppConfig> = {}): AppConfig {
       process.env.AGY_REMOTE_SYNC_CMD !== undefined
         ? process.env.AGY_REMOTE_SYNC_CMD.trim() || undefined
         : (fileCfg.agy?.remoteSyncCmd?.trim() || undefined),
+    daemonDir:
+      process.env.ANTIGRAVITY_DAEMON_DIR !== undefined
+        ? process.env.ANTIGRAVITY_DAEMON_DIR.trim() || undefined
+        : (fileCfg.agy?.daemonDir?.trim() || undefined),
+    serverAddress:
+      process.env.ANTIGRAVITY_SERVER_ADDRESS !== undefined
+        ? process.env.ANTIGRAVITY_SERVER_ADDRESS.trim() || undefined
+        : (fileCfg.agy?.serverAddress?.trim() || undefined),
+    csrfToken:
+      process.env.ANTIGRAVITY_SERVER_CSRF_TOKEN !== undefined
+        ? process.env.ANTIGRAVITY_SERVER_CSRF_TOKEN.trim() || undefined
+        : (fileCfg.agy?.csrfToken?.trim() || undefined),
+    cascadeSource:
+      process.env.ANTIGRAVITY_CASCADE_SOURCE !== undefined
+        ? process.env.ANTIGRAVITY_CASCADE_SOURCE.trim() || undefined
+        : (fileCfg.agy?.cascadeSource?.trim() || undefined),
+    pollIntervalMs:
+      process.env.ANTIGRAVITY_POLL_INTERVAL_MS !== undefined
+        ? parseIntSafe(process.env.ANTIGRAVITY_POLL_INTERVAL_MS, 500)
+        : fileCfg.agy?.pollIntervalMs,
   };
 
   const skills: SkillsConfig = {

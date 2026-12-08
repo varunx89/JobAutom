@@ -130,7 +130,7 @@ export interface JobAutomConfigInput {
   adminUserIds?: number[];
   masterAdminUserIds?: number[];
   agyExecutablePath?: string;
-  agyLaunchAdapter?: 'subprocess' | 'fake' | 'ipc';
+  agyLaunchAdapter?: 'subprocess' | 'fake' | 'ipc' | 'desktop_server';
   sessionTimeoutSec?: number;
   submitTimeoutSec?: number;
   agenticleafEndpoint?: string;

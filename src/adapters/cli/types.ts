@@ -14,6 +14,7 @@ export interface AgySessionConfig {
 
 export interface AgySessionInstance {
   sessionId: string;
+  conversationId?: string;
   pid?: number;
   isAlive: boolean;
   events: EventEmitter;
@@ -27,4 +28,5 @@ export interface AgySessionAdapter {
   checkCapability?(executablePath: string): Promise<{ ok: boolean; reason?: string }>;
   spawnSession(config: AgySessionConfig): Promise<AgySessionInstance>;
   terminateSession(instance: AgySessionInstance, signal?: string): Promise<void>;
+  cancelConversation?(conversationId: string): Promise<void>;
 }

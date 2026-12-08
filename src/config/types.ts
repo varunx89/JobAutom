@@ -33,15 +33,22 @@ export interface TelegramConfig {
   perUserRateLimitWindowSec?: number;
 }
 
+export type AgyLaunchAdapter = 'subprocess' | 'fake' | 'ipc' | 'desktop_server';
+
 export interface AgyCliConfig {
   executablePath: string;
-  launchAdapter: 'subprocess' | 'fake' | 'ipc';
+  launchAdapter: AgyLaunchAdapter;
   defaultModel: string;
   sessionTimeoutSec: number;
   submitTimeoutSec: number;
   strictSubmissionBoundary: boolean;
   extraFlags: string[];
   remoteSyncCmd?: string;
+  daemonDir?: string;
+  serverAddress?: string;
+  csrfToken?: string;
+  cascadeSource?: string;
+  pollIntervalMs?: number;
 }
 
 export interface SkillsConfig {

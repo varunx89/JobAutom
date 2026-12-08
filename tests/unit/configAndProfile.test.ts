@@ -43,6 +43,11 @@ test('Config: Deployment-neutral defaults and Env > jobautom.config.json > defau
     JOBAUTOM_DATABASE_PATH: undefined,
     JOBAUTOM_DB_PATH: undefined,
     AGY_LAUNCH_ADAPTER: undefined,
+    ANTIGRAVITY_DAEMON_DIR: undefined,
+    ANTIGRAVITY_SERVER_ADDRESS: undefined,
+    ANTIGRAVITY_SERVER_CSRF_TOKEN: undefined,
+    ANTIGRAVITY_CASCADE_SOURCE: undefined,
+    ANTIGRAVITY_POLL_INTERVAL_MS: undefined,
     AGENTICLEAF_ENDPOINT: undefined,
     BROWSER_CDP_ENDPOINT: undefined,
     MAX_PENDING_QUEUE_SIZE: undefined,
@@ -355,4 +360,30 @@ test('Schemas: validateCandidateProfile and validateJobPosting enforce strict co
   });
   assert.equal(badPosting.valid, false);
   assert.ok(badPosting.errors.length >= 4);
+});
+
+test('Config: Parses Antigravity Desktop server env overrides (desktop_server, daemonDir, lsAddress, csrfToken, pollIntervalMs)', (t) => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jobautom-cfg-srv-'));
+  const configDir = path.join(rootDir, 'config');
+  fs.mkdirSync(configDir, { recursive: true });
+  t.after(() => fs.rmSync(rootDir, { recursive: true, force: true }));
+
+  withEnv(t, {
+    JOBAUTOM_ROOT: rootDir,
+    JOBAUTOM_CONFIG_DIR: configDir,
+    AGY_LAUNCH_ADAPTER: 'desktop_server',
+    ANTIGRAVITY_DAEMON_DIR: '/tmp/custom-daemon',
+    ANTIGRAVITY_SERVER_ADDRESS: '127.0.0.1:43210',
+    ANTIGRAVITY_SERVER_CSRF_TOKEN: 'tok-xyz',
+    ANTIGRAVITY_CASCADE_SOURCE: 'CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT',
+    ANTIGRAVITY_POLL_INTERVAL_MS: '250',
+  });
+
+  const cfg = loadConfig();
+  assert.equal(cfg.agy.launchAdapter, 'desktop_server');
+  assert.equal(cfg.agy.daemonDir, '/tmp/custom-daemon');
+  assert.equal(cfg.agy.serverAddress, '127.0.0.1:43210');
+  assert.equal(cfg.agy.csrfToken, 'tok-xyz');
+  assert.equal(cfg.agy.cascadeSource, 'CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT');
+  assert.equal(cfg.agy.pollIntervalMs, 250);
 });
