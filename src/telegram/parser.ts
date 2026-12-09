@@ -31,6 +31,7 @@ export interface ExtractedJobSection {
   rawText: string;
   applyUrl?: string;
   applyEmail?: string;
+  emailCc?: string[];
   emailSubject?: string;
   confidence?: number;
   missingFields?: string[];
@@ -811,20 +812,69 @@ export const expandRedirectUrl = resolveCanonicalUrl;
 export const normalizeAndExpandUrl = resolveCanonicalUrl;
 
 /**
- * Extracts links and emails from text + Telegram entities.
+ * Extracts links, primary/CC emails, and requested email subject from text + Telegram entities.
  */
 function extractDestination(
   text: string,
   entities?: TelegramMessageEntity[]
-): { url?: string; email?: string; emailSubject?: string } {
+): { url?: string; email?: string; emailCc?: string[]; emailSubject?: string } {
   const links = rankApplicationUrls(extractLinksWithContext(text, entities));
-  const emailMatch = text.match(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/);
-  const subjectMatch = text.match(/subject\s*(?:[:-]|is)?\s*["“]([^"”\n]+)["”]/i);
+  const emailRegex = /([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g;
+  const emailMatches = [...text.matchAll(emailRegex)];
+
+  let primaryEmail: string | undefined;
+  const ccEmails: string[] = [];
+  let inCcList = false;
+
+  for (let i = 0; i < emailMatches.length; i++) {
+    const match = emailMatches[i];
+    const addr = match[1];
+    const idx = match.index ?? 0;
+    const prevSliceStart = i === 0 ? Math.max(0, idx - 60) : (emailMatches[i - 1].index ?? 0) + emailMatches[i - 1][0].length;
+    const preceding = text.slice(prevSliceStart, idx);
+
+    if (/\bcc\s*[:-]?/i.test(preceding)) {
+      inCcList = true;
+    } else if (/[,;&\s]+/.test(preceding) && !/[.\n!?]/.test(preceding) && inCcList) {
+      inCcList = true;
+    } else {
+      inCcList = false;
+    }
+
+    if (inCcList) {
+      if (addr.toLowerCase() !== primaryEmail?.toLowerCase() && !ccEmails.some((e) => e.toLowerCase() === addr.toLowerCase())) {
+        ccEmails.push(addr);
+      }
+    } else if (!primaryEmail) {
+      primaryEmail = addr;
+    } else if (
+      /\bcc\b/i.test(text.slice(Math.max(0, idx - 40), idx)) &&
+      addr.toLowerCase() !== primaryEmail.toLowerCase() &&
+      !ccEmails.some((e) => e.toLowerCase() === addr.toLowerCase())
+    ) {
+      ccEmails.push(addr);
+    }
+  }
+
+  // Extract quoted subject first, then bounded unquoted "Subject: ..."
+  const quotedSubjectMatch = text.match(
+    /subject(?:\s+line)?\s*(?:[:-]|is|=)?\s*["“']([^"”'\n]{2,140})["”']/i
+  );
+  const unquotedSubjectMatch = !quotedSubjectMatch
+    ? text.match(/\bsubject(?:\s+line)?\s*[:-]\s*([^\n\r|()]{2,120})/i)
+    : null;
+  let emailSubject: string | undefined;
+  if (quotedSubjectMatch) {
+    emailSubject = quotedSubjectMatch[1].trim();
+  } else if (unquotedSubjectMatch) {
+    emailSubject = unquotedSubjectMatch[1].trim().replace(/[.;]+$/, '').trim();
+  }
 
   return {
     url: links.length > 0 ? links[0].url : undefined,
-    email: emailMatch ? emailMatch[1] : undefined,
-    emailSubject: subjectMatch ? subjectMatch[1].trim() : undefined,
+    email: primaryEmail,
+    emailCc: ccEmails.length > 0 ? ccEmails : undefined,
+    emailSubject: emailSubject || undefined,
   };
 }
 
@@ -888,6 +938,7 @@ export function parseSingleJobSection(
     rawText: rawText.trim(),
     applyUrl: dest.url,
     applyEmail: dest.email,
+    emailCc: dest.emailCc,
     emailSubject: dest.emailSubject,
     confidence: Math.round(confidence * 100) / 100,
     missingFields,
@@ -1119,6 +1170,9 @@ export function assembleCanonicalJobPosting(
       email_target: section.applyEmail
         ? {
             to_address: section.applyEmail,
+            ...(section.emailCc && section.emailCc.length > 0
+              ? { cc_addresses: section.emailCc }
+              : {}),
             required_subject: section.emailSubject,
           }
         : undefined,

@@ -415,3 +415,76 @@ test('AntigravityServerAdapter: terminate() invokes CancelCascadeInvocation with
   assert.equal(exited, true);
   assert.equal(mock.requests.some((r) => r.method === 'CancelCascadeInvocation'), true);
 });
+
+test('AntigravityServerAdapter: does NOT exit prematurely on transient IDLE while non-daemon run_command is active', async (t) => {
+  const mock = createMockLanguageServer();
+  await new Promise<void>((resolve) => mock.server.listen(0, '127.0.0.1', resolve));
+  const port = (mock.server.address() as any).port;
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'jobautom-srv-idle-race-'));
+
+  t.after(async () => {
+    await new Promise<void>((resolve) => mock.server.close(() => resolve()));
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  });
+
+  const adapter = new AntigravityServerAdapter({
+    serverAddress: `127.0.0.1:${port}`,
+    csrfToken: 'csrf-test-token',
+    pollIntervalMs: 40,
+  });
+  const promptPath = path.join(tmpWs, 'prompt.md');
+  fs.writeFileSync(promptPath, 'Submit form via slow background command');
+
+  let exitFiredEarly = false;
+  mock.setOnSendMessage((_cid, _body, state) => {
+    state.status = 'CASCADE_RUN_STATUS_IDLE'; // language_server flipped IDLE while background run_command still RUNNING!
+    const cmdIdx = state.steps.length;
+    state.steps.push(
+      {
+        type: 'CORTEX_STEP_TYPE_RUN_COMMAND',
+        status: 'CORTEX_STEP_STATUS_RUNNING',
+        runCommand: { commandLine: 'python3 slow_submit.py', isDaemon: false },
+      },
+      {
+        type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+        status: 'CORTEX_STEP_STATUS_DONE',
+        plannerResponse: { response: 'Waiting for command to finish.\n' },
+      }
+    );
+
+    // Finish background command after 220ms (> 5 poll cycles) and emit completion token
+    setTimeout(() => {
+      state.steps[cmdIdx].status = 'CORTEX_STEP_STATUS_DONE';
+      state.steps.push({
+        type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+        status: 'CORTEX_STEP_STATUS_DONE',
+        plannerResponse: { response: '[[JOB_COMPLETED_SUCCESSFULLY]]\n' },
+      });
+    }, 220);
+  });
+
+  const inst = await adapter.spawnSession({
+    executablePath: 'unused',
+    workspaceDir: tmpWs,
+    modelTier: 'inherit',
+    promptFilePath: promptPath,
+    sessionTimeoutSec: 30,
+  });
+
+  const texts: string[] = [];
+  inst.events.on('stdout', (buf: Buffer) => {
+    texts.push(buf.toString('utf8'));
+  });
+
+  setTimeout(() => {
+    if (!inst.isAlive) exitFiredEarly = true;
+  }, 150);
+
+  const code = await new Promise<number | null>((resolve) => {
+    inst.events.once('exit', (exitCode) => resolve(exitCode));
+  });
+
+  assert.equal(exitFiredEarly, false, 'Must wait for running non-daemon step before exiting on IDLE');
+  assert.equal(code, 0);
+  assert.ok(texts.join('').includes('[[JOB_COMPLETED_SUCCESSFULLY]]'));
+});

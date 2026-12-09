@@ -27,6 +27,9 @@ export interface WorkspacePaths {
   verificationScreenshotPath: string;
   submissionReceiptPath: string;
   preSubmissionSummaryPath: string;
+  emailDraftPath: string;
+  emailBodyPath: string;
+  emailSentReceiptPath: string;
   jdMarkdownPath: string;
   remarksPath: string;
   attachmentsDir: string;
@@ -184,6 +187,9 @@ export class WorkspaceManager {
       verificationScreenshotPath: path.join(artifactsDir, 'verification_fullpage.png'),
       submissionReceiptPath: path.join(artifactsDir, 'submission_receipt.png'),
       preSubmissionSummaryPath: path.join(artifactsDir, 'pre_submission_summary.json'),
+      emailDraftPath: path.join(artifactsDir, 'email_draft.json'),
+      emailBodyPath: path.join(artifactsDir, 'email_body.md'),
+      emailSentReceiptPath: path.join(artifactsDir, 'email_sent_receipt.json'),
       // Writable normalized JD output resides in artifacts/JD.md (input/JD.md is read-only)
       jdMarkdownPath: path.join(artifactsDir, 'JD.md'),
       remarksPath: path.join(inputDir, 'Remarks.md'),
@@ -238,6 +244,8 @@ export class WorkspaceManager {
       `- **Channel Type:** ${jobPosting.channel_type}`,
       `- **Application Web URL:** ${jobPosting.application_target.web_url ?? 'N/A'}`,
       `- **Application Email:** ${jobPosting.application_target.email_target?.to_address ?? 'N/A'}`,
+      `- **Application Email CC:** ${(jobPosting.application_target.email_target?.cc_addresses ?? []).join(', ') || 'N/A'}`,
+      `- **Required Email Subject:** ${jobPosting.application_target.email_target?.required_subject ?? 'N/A'}`,
       `- **Location:** ${jobPosting.location?.city ?? 'N/A'} (${jobPosting.location?.workplace_type ?? 'UNKNOWN'})`,
       `- **Compensation:** ${jobPosting.compensation?.raw_text ?? 'N/A'}`,
       `- **Skills Required:** ${(jobPosting.skills_required ?? []).join(', ') || 'N/A'}`,

@@ -1,4 +1,5 @@
 import { routeApplicationChannel } from '../adapters/skills/channelRouter.ts';
+import { buildConciseEmailGuidelinesSummary } from '../adapters/skills/gmailAdapter.ts';
 import type { CanonicalJobPosting, CandidateMasterProfile, UserInstructions } from '../config/schemas.ts';
 import { resolveRoleOverride } from '../domain/candidate.ts';
 
@@ -64,6 +65,8 @@ export interface BuildPromptOptions {
   learnedAnswers?: string[];
   priorResolveGuidance?: string[];
   priorErrorReason?: string | null;
+  emailAdapterConfigured?: boolean;
+  gmailAccount?: string;
 }
 
 export function buildSystemPrompt(
@@ -103,11 +106,22 @@ export function buildSystemPrompt(
     ? `\n## 3b. Role-Specific Profile Guidance\n${JSON.stringify(roleOverride, null, 2)}\n`
     : '';
 
-  const routeDecision = routeApplicationChannel(jobPosting);
+  const routeDecision = routeApplicationChannel(jobPosting, {
+    emailAdapterConfigured: options?.emailAdapterConfigured === true,
+  });
+  const hasEmailTarget = Boolean(jobPosting.application_target.email_target?.to_address);
+  const emailSummaryHint = hasEmailTarget
+    ? buildConciseEmailGuidelinesSummary(jobPosting, candidateProfile)
+    : '';
+  const safeEmailHint = sanitizeHeaderField(emailSummaryHint);
+  const safeGmailAcct = sanitizeHeaderField(options?.gmailAccount || '') || 'primary connected account';
+
   const channelGuidanceBlock =
-    routeDecision.route === 'MANUAL_REVIEW'
-      ? `4. CHANNEL ROUTING GATE (${routeDecision.route}): ${routeDecision.reason} Inspect target (${safeTargetUrl}) via CDP if accessible to verify whether fields can be staged without login/captcha. Prepare the tailored resume in working/resume.pdf and write operator notes to artifacts/Remarks.md, then emit ${tokenPrefix}[[JOB_AWAITING_INPUT: Manual review required for ${routeDecision.route} (${safeTargetUrl}) — specify exact blocker or missing inputs]] or stop at checkpoint WITHOUT attempting autonomous final submission.`
-      : `4. CHANNEL ROUTING (${routeDecision.route}): ${routeDecision.reason}`;
+    routeDecision.route === 'DIRECT_EMAIL'
+      ? `4. CHANNEL ROUTING (${routeDecision.route} via gmail-apply): ${routeDecision.reason} Gmail account: ${safeGmailAcct}. Target details: ${safeEmailHint}. Use skill gmail-apply (~/.gemini/config/skills/gmail-apply/SKILL.md): stage ONLY a Gmail draft (ask_custom_permission gmail.draft({"id":"*"})) with working/resume.pdf attached and concise markdown body (artifacts/email_body.md), render preview screenshot to artifacts/verification_fullpage.png, and STOP at checkpoint BEFORE requesting gmail.send or running send-draft.`
+      : routeDecision.route === 'MANUAL_REVIEW'
+        ? `4. CHANNEL ROUTING GATE (${routeDecision.route}): ${routeDecision.reason} Inspect target (${safeTargetUrl}) via CDP if accessible to verify whether fields can be staged without login/captcha. Prepare the tailored resume in working/resume.pdf and write operator notes to artifacts/Remarks.md, then emit ${tokenPrefix}[[JOB_AWAITING_INPUT: Manual review required for ${routeDecision.route} (${safeTargetUrl}) — specify exact blocker or missing inputs]] or stop at checkpoint WITHOUT attempting autonomous final submission.`
+        : `4. CHANNEL ROUTING (${routeDecision.route}): ${routeDecision.reason}${hasEmailTarget && options?.emailAdapterConfigured ? ` Hybrid email target detected (${safeEmailHint}): in addition to staging the web form, stage the companion Gmail draft via gmail-apply before checkpoint.` : ''}`;
 
   const titleShortId = options.shortCode
     ? `#${sanitizeHeaderField(options.shortCode)}`
@@ -186,15 +200,36 @@ Step 1: Parse <untrusted_job_description> and write a normalized summary into ar
 Step 2: Emit: ${tokenPrefix}[[JOB_PROGRESS: Analyzing job description and requirements]]
 Step 3: If working/resume.tex or working/main.tex exists, tailor bullet points using skill agenticleaf at ${safeLeafEndpoint}. Compile to working/resume.pdf.
 Step 4: Emit: ${tokenPrefix}[[JOB_PROGRESS: Tailoring resume and preparing application fields]]
-Step 5: Navigate to target URL via CDP tab isolation. Map candidate profile fields to discovered inputs. Upload resume PDF if requested. If an intermediate gate (such as an Email OTP / "Verify" button needed to unlock remaining fields or resume upload) or missing answer requires human action BEFORE final submission, trigger the OTP / verification step now during Step 5 and emit ${tokenPrefix}[[JOB_AWAITING_INPUT: <question summary>]] — NEVER defer multi-step form gates past Step 9 checkpoint approval.
-Step 6: Emit: ${tokenPrefix}[[JOB_PROGRESS: Mapping form fields and uploading resume]]
-Step 7: Capture full-page screenshot into artifacts/verification_fullpage.png (use \`python3 ~/.gemini/config/skills/browser-daemon/scripts/browser_cdp.py screenshot <TAB_ID> --full-page --out artifacts/verification_fullpage.png\`).
-Step 8: Write JSON summary of filled values into artifacts/pre_submission_summary.json.
+Step 5: ${
+    routeDecision.route === 'DIRECT_EMAIL'
+      ? `Using skill gmail-apply (~/.gemini/config/skills/gmail-apply/SKILL.md): verify Gmail identity (\`gmail --version\`, \`gmail readonly sendas --json\`), check duplicates (\`gmail readonly search\`), write a crisp factual body (110–170 words) to artifacts/email_body.md, validate via \`validate_email_payload.py --workspace "$PWD" ... --attachment working/resume.pdf\`, call \`ask_custom_permission\` ONLY for \`gmail.draft({"id":"*"})\`, create the Gmail draft with \`--md --body-file artifacts/email_body.md --file working/resume.pdf\`, verify via \`gmail readonly get-draft\`, and save artifacts/email_draft.json. NEVER send the email before Step 10!`
+      : `Navigate to target URL via CDP tab isolation. Map candidate profile fields to discovered inputs. Upload resume PDF if requested. If an intermediate gate (such as an Email OTP / "Verify" button needed to unlock remaining fields or resume upload) or missing answer requires human action BEFORE final submission, trigger the OTP / verification step now during Step 5 and emit ${tokenPrefix}[[JOB_AWAITING_INPUT: <question summary>]] — NEVER defer multi-step form gates past Step 9 checkpoint approval.${
+          hasEmailTarget && options?.emailAdapterConfigured
+            ? ` Also, if the posting asks to email ${sanitizeHeaderField(jobPosting.application_target.email_target?.to_address ?? '')} in addition to the form, stage that companion Gmail draft via gmail-apply (artifacts/email_body.md + artifacts/email_draft.json) using \`gmail.draft({"id":"*"})\` without sending it yet.`
+            : ''
+        }`
+  }
+Step 6: Emit: ${tokenPrefix}[[JOB_PROGRESS: ${routeDecision.route === 'DIRECT_EMAIL' ? 'Drafting concise application email via gmail-apply' : 'Mapping form fields and uploading resume'}]]
+Step 7: ${
+    routeDecision.route === 'DIRECT_EMAIL'
+      ? `Render artifacts/email_preview.html via \`python3 ~/.gemini/config/skills/gmail-apply/scripts/render_email_card.py preview --draft-json artifacts/email_draft.json --body-file artifacts/email_body.md ... --out artifacts/email_preview.html\`, open it in an isolated CDP tab via \`browser_cdp.py\`, capture artifacts/verification_fullpage.png (--full-page), and close ONLY that preview tab.`
+      : `Capture full-page screenshot into artifacts/verification_fullpage.png (use \`python3 ~/.gemini/config/skills/browser-daemon/scripts/browser_cdp.py screenshot <TAB_ID> --full-page --out artifacts/verification_fullpage.png\`).`
+  }
+Step 8: Write JSON summary of filled values into artifacts/pre_submission_summary.json${routeDecision.route === 'DIRECT_EMAIL' ? ' (keep `"email"` equal to `<verified_candidate_profile>` primary_email and store `to_address`, `cc_addresses`, `sender_address`, `email_subject`, `draft_id`, `attachment` separately)' : ''}.
 Step 9: Emit checkpoint token: ${tokenPrefix}[[JOB_CHECKPOINT_VERIFICATION_REQUIRED]]
 Step 10: Await Solver authorization signal (APPROVE_SUBMISSION:<token>). Upon receiving it:
-  - Click final Submit once, and inspect whether the portal confirms submission or presents a post-click verification gate (e.g. Greenhouse 8-character Email Verification / Security Code).
+${
+  routeDecision.route === 'DIRECT_EMAIL'
+    ? `  - Verify artifacts/email_draft.json and draft ID via \`gmail readonly get-draft <DRAFT_ID> --json\`, call \`ask_custom_permission\` for \`gmail.send({"id":"*"})\`, and execute \`gmail mutate send-draft <DRAFT_ID>\`.
+  - Confirm delivery via \`gmail readonly search "in:sent to:<TO_EMAIL>" --max 3 --json\`, save artifacts/email_sent_receipt.json, render artifacts/email_receipt.html -> capture artifacts/submission_receipt.png via isolated CDP tab -> close tab, verify artifacts/submission_receipt.png exists, and emit: ${tokenPrefix}[[JOB_COMPLETED_SUCCESSFULLY]]`
+    : `  - Click final Submit once, and inspect whether the portal confirms submission or presents a post-click verification gate (e.g. Greenhouse 8-character Email Verification / Security Code).${
+        hasEmailTarget && options?.emailAdapterConfigured
+          ? `\n  - If artifacts/email_draft.json was staged for a hybrid email+form posting, ALSO request \`gmail.send({"id":"*"})\`, run \`gmail mutate send-draft <DRAFT_ID>\`, and save artifacts/email_sent_receipt.json.`
+          : ''
+      }
   - If an OTP / verification code is requested after clicking Submit, keep the browser tab OPEN and emit: ${tokenPrefix}[[JOB_AWAITING_INPUT: <exact OTP/code prompt>]].
-  - Otherwise wait for post-submit navigation/confirmation text (\`document.readyState === "complete"\`) to settle, capture artifacts/submission_receipt.png (with bounded connect/recv timeouts), close ONLY your tab (\`browser_cdp.py close <TAB_ID>\`), verify artifacts/submission_receipt.png exists, and emit: ${tokenPrefix}[[JOB_COMPLETED_SUCCESSFULLY]]
+  - Otherwise wait for post-submit navigation/confirmation text (\`document.readyState === "complete"\`) to settle, capture artifacts/submission_receipt.png (with bounded connect/recv timeouts), close ONLY your tab (\`browser_cdp.py close <TAB_ID>\`), verify artifacts/submission_receipt.png exists, and emit: ${tokenPrefix}[[JOB_COMPLETED_SUCCESSFULLY]]`
+}
 
 If ANY unrecoverable error occurs, emit: ${tokenPrefix}[[FATAL_ERROR: <brief description>]]
 `;

@@ -132,4 +132,39 @@ test('PromptBuilder: Header Newline Sanitization, Iterative CDATA Escape & Manua
   assert.ok(prompt.includes('CHANNEL ROUTING GATE (MANUAL_REVIEW)'));
   assert.ok(prompt.includes('Previous Attempt Diagnostic'));
   assert.ok(prompt.includes('Greenhouse email OTP needed retry cleanly'));
+
+  const directEmailPosting: CanonicalJobPosting = {
+    job_uuid: 'uuid-email-1',
+    company_name: 'Cervana AI',
+    role_title: 'Founding Software Engineer',
+    channel_type: 'DIRECT_EMAIL',
+    application_target: {
+      email_target: {
+        to_address: 'contact@cervanaai.com',
+        cc_addresses: ['founder@cervanaai.com'],
+        required_subject: 'Application — Founding Software Engineer',
+      },
+    },
+    provenance: {
+      telegram_chat_id: -1001,
+      telegram_message_id: 303,
+      captured_at: new Date().toISOString(),
+    },
+  };
+
+  const emailPrompt = buildSystemPrompt(
+    directEmailPosting,
+    makeCandidateProfile(),
+    { job_uuid: 'uuid-email-1' },
+    'Email contact@cervanaai.com with resume.',
+    'http://127.0.0.1:9222',
+    'http://127.0.0.1:3013',
+    'nonce-email',
+    { emailAdapterConfigured: true, gmailAccount: 'varunx89@gmail.com' }
+  );
+  assert.ok(emailPrompt.includes('CHANNEL ROUTING (DIRECT_EMAIL via gmail-apply)'));
+  assert.ok(emailPrompt.includes('gmail.draft'));
+  assert.ok(emailPrompt.includes('NEVER send the email before Step 10'));
+  assert.ok(emailPrompt.includes('render_email_card.py preview'));
+  assert.ok(emailPrompt.includes('gmail mutate send-draft'));
 });

@@ -59,6 +59,8 @@ export interface SkillsConfig {
   compilerBinPath: string;
   maxRepairCycles: number;
   gformsInjectionDefenseLevel: 'strict' | 'standard';
+  emailEnabled?: boolean;
+  gmailAccount?: string;
 }
 
 export interface TelemetryConfig {

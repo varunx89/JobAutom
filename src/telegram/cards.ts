@@ -118,7 +118,8 @@ export function formatProgressCard(
   totalSteps: number,
   currentStatus: string,
   progressPercent: number,
-  shortCode?: string | null
+  shortCode?: string | null,
+  options?: { channelType?: string }
 ): string {
   const shortUuid = escapeHtml(jobUuid.slice(0, 8));
   const clampedPercent = Math.max(0, Math.min(100, Math.round(progressPercent)));
@@ -131,6 +132,11 @@ export function formatProgressCard(
   const safeStatus = escapeHtml(scrubCardSecrets(currentStatus));
   const idLabel = shortCode ? `<code>#${escapeHtml(shortCode)}</code> (<code>#JOB-${shortUuid}</code>)` : `<code>#JOB-${shortUuid}</code>`;
 
+  const isDirectEmail = options?.channelType === 'DIRECT_EMAIL';
+  const step3Label = isDirectEmail
+    ? 'Concise Email Draft Staged via gmail-apply'
+    : 'Form / Email Targets Prepared (browser-daemon / gmail-apply)';
+
   return [
     `<b>⚙️ APPLICATION IN PROGRESS:</b> ${idLabel}`,
     `--------------------------------------------------`,
@@ -141,7 +147,7 @@ export function formatProgressCard(
     ``,
     `• [${stepNumber > 1 ? '✓' : '▶'}] Job Description Analyzed & Normalized`,
     `• [${stepNumber > 2 ? '✓' : stepNumber === 2 ? '▶' : ' '}] LaTeX Resume Tailored via agenticleaf`,
-    `• [${stepNumber > 3 ? '✓' : stepNumber === 3 ? '▶' : ' '}] Form Fields Mapped via browser-daemon`,
+    `• [${stepNumber > 3 ? '✓' : stepNumber === 3 ? '▶' : ' '}] ${step3Label}`,
     `• [${stepNumber > 4 ? '✓' : stepNumber === 4 ? '▶' : ' '}] Pre-Submission Checkpoint Verification`,
     `• [${stepNumber > 5 ? '✓' : stepNumber === 5 ? '▶' : ' '}] Final Submission & Archival`,
     ``,

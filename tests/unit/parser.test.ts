@@ -258,3 +258,27 @@ test('SSRF Guard, Redirect Expansion, URL Normalization & Candidate-Scoped Dedup
   const h2 = computeDedupHash(502, resolved, 'Acme', 'SWE');
   assert.equal(h1, h2);
 });
+
+test('Parser: DIRECT_EMAIL extracts primary To, CC addresses, and unquoted Subject', () => {
+  const msg = [
+    'Company: Cervana AI',
+    'Role: Founding Software Engineer',
+    'Location: Bengaluru (Onsite)',
+    'Send your resume to contact@cervanaai.com (CC: founder@cervanaai.com, talent@cervanaai.com)',
+    'Subject: Application - Founding SWE',
+  ].join('\n');
+
+  const section = parseSingleJobSection(msg, 1);
+  assert.equal(section.applyEmail, 'contact@cervanaai.com');
+  assert.deepEqual(section.emailCc, ['founder@cervanaai.com', 'talent@cervanaai.com']);
+  assert.equal(section.emailSubject, 'Application - Founding SWE');
+
+  const posting = assembleCanonicalJobPosting(section, -1001, 777, false);
+  assert.equal(posting.channel_type, 'DIRECT_EMAIL');
+  assert.equal(posting.application_target.email_target?.to_address, 'contact@cervanaai.com');
+  assert.deepEqual(posting.application_target.email_target?.cc_addresses, [
+    'founder@cervanaai.com',
+    'talent@cervanaai.com',
+  ]);
+  assert.equal(posting.application_target.email_target?.required_subject, 'Application - Founding SWE');
+});

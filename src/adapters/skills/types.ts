@@ -100,3 +100,32 @@ export interface GoogleFormsAdapter {
     approvalToken: string
   ): Promise<{ confirmed: boolean; receiptText?: string }>;
 }
+
+export interface EmailApplicationDraft {
+  to: string;
+  cc?: string[];
+  bcc?: string[];
+  from?: string;
+  subject: string;
+  bodyMarkdown: string;
+  attachmentPaths?: string[];
+  companyName?: string;
+  roleTitle?: string;
+}
+
+export interface EmailDraftValidationResult {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+  wordCount: number;
+  normalizedTo: string;
+  normalizedCc: string[];
+  normalizedSubject: string;
+}
+
+export interface GmailApplyAdapter {
+  isConfigured(): boolean;
+  validateDraft(draft: EmailApplicationDraft, workspaceDir?: string): EmailDraftValidationResult;
+  renderPreviewHtml(draft: EmailApplicationDraft & { draftId?: string; senderEmail?: string }): string;
+  renderReceiptHtml(receipt: EmailApplicationDraft & { draftId?: string; messageId?: string; threadId?: string; sentAtIso: string; senderEmail?: string }): string;
+}

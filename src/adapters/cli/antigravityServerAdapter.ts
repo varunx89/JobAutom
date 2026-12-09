@@ -66,6 +66,7 @@ interface TrajectoryStep {
   runCommand?: {
     commandLine?: string;
     exitCode?: number;
+    isDaemon?: boolean;
   };
   mcpTool?: {
     serverName?: string;
@@ -664,6 +665,7 @@ export class AntigravityServerAdapter implements AgySessionAdapter {
     let lastErrorText: string | undefined;
     let sawActiveOrNewSteps = false;
     let emptyIdleTicks = 0;
+    let consecutiveSettledIdleTicks = 0;
     let consecutivePollErrors = 0;
 
     const processStep = async (stepIndex: number, step: TrajectoryStep) => {
@@ -763,7 +765,7 @@ export class AntigravityServerAdapter implements AgySessionAdapter {
       }
     };
 
-    const drainSteps = async (): Promise<void> => {
+    const drainSteps = async (): Promise<{ hasActiveStep: boolean; hadStepProgress: boolean }> => {
       const stepsRes = await this.callRpc<{ steps?: TrajectoryStep[] }>(
         conn,
         'GetCascadeTrajectorySteps',
@@ -771,8 +773,22 @@ export class AntigravityServerAdapter implements AgySessionAdapter {
         20_000
       );
       const steps = Array.isArray(stepsRes.steps) ? stepsRes.steps : [];
+      const prevCursor = stepCursor;
       for (let offset = 0; offset < steps.length; offset++) {
         await processStep(stepCursor + offset, steps[offset]);
+      }
+
+      let hasActiveStep = false;
+      for (const s of steps) {
+        const st = s?.status ?? '';
+        if (!TERMINAL_STEP_STATUSES.has(st)) {
+          const isDaemonCmd =
+            s?.type === 'CORTEX_STEP_TYPE_RUN_COMMAND' && s?.runCommand?.isDaemon === true;
+          if (!isDaemonCmd) {
+            hasActiveStep = true;
+            break;
+          }
+        }
       }
 
       let advance = 0;
@@ -788,6 +804,10 @@ export class AntigravityServerAdapter implements AgySessionAdapter {
         advance++;
       }
       stepCursor += advance;
+      return {
+        hasActiveStep,
+        hadStepProgress: stepCursor > prevCursor || steps.length > 0,
+      };
     };
 
     const self = this;
@@ -817,6 +837,7 @@ export class AntigravityServerAdapter implements AgySessionAdapter {
         if (!isAlive || terminated) {
           throw new Error('Cannot send input: antigravity server session is not alive or closed');
         }
+        consecutiveSettledIdleTicks = 0;
         await self.callRpc(conn, 'SendUserCascadeMessage', {
           cascadeId,
           items: [{ text: input }],
@@ -876,11 +897,31 @@ export class AntigravityServerAdapter implements AgySessionAdapter {
           emptyIdleTicks++;
         }
 
-        await drainSteps();
+        const drainState = await drainSteps();
 
-        if (status === 'CASCADE_RUN_STATUS_IDLE' && (sawActiveOrNewSteps || emptyIdleTicks >= 6)) {
+        // Keep polling while language_server reports IDLE between a backgrounded non-daemon
+        // tool (e.g. run_command exceeding WaitMsBeforeAsync) and its task_notification wakeup.
+        if (status === 'CASCADE_RUN_STATUS_IDLE' && !drainState.hasActiveStep) {
+          consecutiveSettledIdleTicks++;
+        } else {
+          consecutiveSettledIdleTicks = 0;
+          if (drainState.hasActiveStep) {
+            sawActiveOrNewSteps = true;
+          }
+        }
+
+        const readyToExitAfterActivity =
+          sawActiveOrNewSteps && consecutiveSettledIdleTicks >= 2;
+        const stalledWithNoActivity = !sawActiveOrNewSteps && emptyIdleTicks >= 6;
+
+        if (status === 'CASCADE_RUN_STATUS_IDLE' && !drainState.hasActiveStep && (readyToExitAfterActivity || stalledWithNoActivity)) {
           // Final drain pass to capture any step completed right as status flipped to IDLE
-          await drainSteps();
+          const finalDrain = await drainSteps();
+          if (finalDrain.hasActiveStep) {
+            consecutiveSettledIdleTicks = 0;
+            scheduleNextPoll();
+            return;
+          }
           const hasFailure = Boolean(lastErrorText) || !sawActiveOrNewSteps;
           emitStdout(
             JSON.stringify({

@@ -296,6 +296,16 @@ export function loadConfig(overrides: DeepPartial<AppConfig> = {}): AppConfig {
       ((process.env.GFORMS_INJECTION_DEFENSE_LEVEL as SkillsConfig['gformsInjectionDefenseLevel'] | undefined) ||
         fileCfg.skills?.gformsInjectionDefenseLevel ||
         'strict'),
+    emailEnabled:
+      process.env.EMAIL_ADAPTER_ENABLED !== undefined
+        ? process.env.EMAIL_ADAPTER_ENABLED.toLowerCase() === 'true'
+        : process.env.GMAIL_APPLY_ENABLED !== undefined
+          ? process.env.GMAIL_APPLY_ENABLED.toLowerCase() === 'true'
+          : (fileCfg.skills?.emailEnabled ?? false),
+    gmailAccount:
+      process.env.GMAIL_ACCOUNT !== undefined
+        ? process.env.GMAIL_ACCOUNT.trim() || undefined
+        : (fileCfg.skills?.gmailAccount?.trim() || undefined),
   };
 
   const telemetry: TelemetryConfig = {

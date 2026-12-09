@@ -153,6 +153,9 @@ export class ZipPackager {
     addFile('screenshots/02_post_submission_receipt.png', paths.submissionReceiptPath);
     addFile('data/job_metadata.json', paths.jobMetadataPath);
     addFile('data/pre_submission_summary.json', paths.preSubmissionSummaryPath);
+    addFile('data/email_draft.json', paths.emailDraftPath);
+    addFile('data/email_body.md', paths.emailBodyPath);
+    addFile('data/email_sent_receipt.json', paths.emailSentReceiptPath);
     addFile('data/user_instructions.md', paths.userInstructionsPath);
     addFile('logs/session_output.log', paths.stdoutLogPath, true); // scrub secrets in logs
     addFile('logs/event_trace.jsonl', paths.eventStreamLogPath, true);

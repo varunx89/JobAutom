@@ -114,7 +114,15 @@ function isValidPngFile(filePath: string): boolean {
 function deriveProgressStep(msg: string, prevStep: number): { step: number; percent: number } {
   const lower = msg.toLowerCase();
   if (lower.includes('checkpoint')) return { step: 4, percent: 80 };
-  if (lower.includes('form') || lower.includes('upload') || lower.includes('browser') || lower.includes('cdp')) {
+  if (
+    lower.includes('form') ||
+    lower.includes('upload') ||
+    lower.includes('browser') ||
+    lower.includes('cdp') ||
+    lower.includes('gmail') ||
+    lower.includes('email') ||
+    lower.includes('draft')
+  ) {
     return { step: 3, percent: 60 };
   }
   if (lower.includes('resume') || lower.includes('tailor') || lower.includes('agenticleaf')) {
@@ -935,6 +943,8 @@ export class WorkerDaemon implements SolverWorkerBridge {
           learnedAnswers,
           priorResolveGuidance,
           priorErrorReason: job.error_reason,
+          emailAdapterConfigured: Boolean(this.config.skills.emailEnabled),
+          gmailAccount: this.config.skills.gmailAccount,
         }
       );
       fs.writeFileSync(paths.systemPromptPath, systemPrompt, { mode: 0o600 });
@@ -1310,7 +1320,8 @@ export class WorkerDaemon implements SolverWorkerBridge {
               5,
               msg,
               prog.percent,
-              latest.short_code
+              latest.short_code,
+              { channelType: latest.channel_type }
             );
             await this.primaryBotClient.editMessageText(targetChatId, targetMsgId, cardText).catch(() => {});
           }
@@ -1788,25 +1799,55 @@ export class WorkerDaemon implements SolverWorkerBridge {
     session.submitStartTime = Date.now();
     session.humanWaitStartTime = null;
 
+    const isDirectEmail = currentJob.channel_type === 'DIRECT_EMAIL';
+    let hasHybridEmailTarget = false;
     try {
-      await this.dispatchTurnOrResume(
-        session,
-        `APPROVE_SUBMISSION:${submitToken}`,
-        'resume_submit.md',
-        [
+      const parsed = JSON.parse(currentJob.canonical_payload_json || '{}');
+      hasHybridEmailTarget = Boolean(parsed?.application_target?.email_target?.to_address);
+    } catch {
+      // ignore malformed JSON fallback
+    }
+
+    const submitInstructions = isDirectEmail
+      ? [
+          `[AUTHORIZATION GRANTED]`,
+          `A human administrator has authorized final submission (token: APPROVE_SUBMISSION:${submitToken}).`,
+          `Follow these exact steps cleanly via skill gmail-apply without hanging:`,
+          `1. Read artifacts/email_draft.json and verify DRAFT_ID exists via \`gmail readonly get-draft <DRAFT_ID> --json\`. If the draft is missing/deleted OR needs operator edits from artifacts/email_body.md, re-create or run \`gmail mutate update-draft <DRAFT_ID> --md --body-file artifacts/email_body.md\` before sending.`,
+          `2. Request send permission via \`ask_custom_permission\` with Grant \`gmail.send({"id":"*"})\`.`,
+          `3. Execute \`gmail mutate send-draft <DRAFT_ID>\` and inspect exit status + output.`,
+          `4. If sending fails due to missing Gmail authentication, invalid recipient, or hard policy/bounce error, DO NOT fake completion — emit [JOB_EVENT:${session.sessionNonce}] [[JOB_AWAITING_INPUT: <exact Gmail error or recipient blocker>]] immediately.`,
+          `5. Confirm sent message in Gmail via \`gmail readonly search "in:sent to:<TO_EMAIL>" --max 3 --json\`, save artifacts/email_sent_receipt.json, render artifacts/email_receipt.html via \`python3 ~/.gemini/config/skills/gmail-apply/scripts/render_email_card.py receipt ...\`, capture artifacts/submission_receipt.png in an isolated browser_cdp.py tab, and close ONLY that tab.`,
+          `6. Verify artifacts/submission_receipt.png exists on disk, then output:`,
+          `[JOB_EVENT:${session.sessionNonce}] [[JOB_COMPLETED_SUCCESSFULLY]]`,
+          ``,
+        ].join('\n')
+      : [
           `[AUTHORIZATION GRANTED]`,
           `A human administrator has authorized final submission (token: APPROVE_SUBMISSION:${submitToken}).`,
           `Follow these exact steps cleanly without hanging:`,
           `1. Check active CDP tabs (browser_cdp.py list). If your prepared tab disappeared BEFORE you clicked Submit, DO NOT spend submit budget re-filling the entire form — emit [JOB_EVENT:${session.sessionNonce}] [[JOB_AWAITING_INPUT: Prepared browser tab closed before final submit click]] immediately.`,
           `2. Click final Submit once and inspect the page response.`,
           `3. If clicking Submit triggers an email OTP / 8-character Security Code (such as Greenhouse email verification) or a mandatory post-click validation blocker rather than confirming submission, DO NOT close the browser tab and DO NOT emit completion — emit [JOB_EVENT:${session.sessionNonce}] [[JOB_AWAITING_INPUT: <exact prompt including email/code needed>]] immediately so an operator can reply with the code in the live tab.`,
+          ...(hasHybridEmailTarget && this.config.skills.emailEnabled
+            ? [
+                `3b. Hybrid email step: if artifacts/email_draft.json exists, ALSO request \`ask_custom_permission\` for \`gmail.send({"id":"*"})\`, execute \`gmail mutate send-draft <DRAFT_ID>\`, and save artifacts/email_sent_receipt.json.`,
+              ]
+            : []),
           `4. Wait until post-submit navigation/confirmation settles (e.g. "Your response has been recorded", "Application submitted", confirmation DOM, or document.readyState === "complete") before capturing a screenshot.`,
           `5. Save the confirmation screenshot to artifacts/submission_receipt.png using bounded timeouts (prefer python3 ~/.gemini/config/skills/browser-daemon/scripts/browser_cdp.py screenshot <TAB_ID> --full-page --out artifacts/submission_receipt.png, or ensure any CDP helper sets explicit connect/recv timeouts so it cannot hang during navigation).`,
           `6. Close ONLY the browser tab you opened for this job (browser_cdp.py close <TAB_ID>).`,
           `7. Verify artifacts/submission_receipt.png exists on disk, then output:`,
           `[JOB_EVENT:${session.sessionNonce}] [[JOB_COMPLETED_SUCCESSFULLY]]`,
           ``,
-        ].join('\n')
+        ].join('\n');
+
+    try {
+      await this.dispatchTurnOrResume(
+        session,
+        `APPROVE_SUBMISSION:${submitToken}`,
+        'resume_submit.md',
+        submitInstructions
       );
     } finally {
       session.resuming = false;
