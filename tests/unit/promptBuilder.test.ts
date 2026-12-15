@@ -166,5 +166,6 @@ test('PromptBuilder: Header Newline Sanitization, Iterative CDATA Escape & Manua
   assert.ok(emailPrompt.includes('gmail.draft'));
   assert.ok(emailPrompt.includes('NEVER send the email before Step 10'));
   assert.ok(emailPrompt.includes('render_email_card.py preview'));
+  assert.ok(emailPrompt.includes('render_email_card.py receipt --draft-json artifacts/email_draft.json --receipt-json artifacts/email_sent_receipt.json'));
   assert.ok(emailPrompt.includes('gmail mutate send-draft'));
 });

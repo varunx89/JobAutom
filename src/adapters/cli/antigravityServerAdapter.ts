@@ -100,6 +100,13 @@ const TERMINAL_STEP_STATUSES = new Set([
   'CORTEX_STEP_STATUS_INVALID',
 ]);
 
+// Step types that represent scheduler/retry/wakeup boundaries rather than the end of an agent response.
+const TRANSIENT_IDLE_STEP_TYPES = new Set([
+  'CORTEX_STEP_TYPE_SYSTEM_MESSAGE',
+  'CORTEX_STEP_TYPE_USER_INPUT',
+  'CORTEX_STEP_TYPE_ERROR_MESSAGE',
+]);
+
 function normalizeServerAddress(rawAddress: string): string {
   const trimmed = rawAddress.trim().replace(/\/+$/, '');
   if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
@@ -663,6 +670,8 @@ export class AntigravityServerAdapter implements AgySessionAdapter {
     const reportedErrors = new Set<number>();
     const approvedInteractions = new Set<number>();
     let lastErrorText: string | undefined;
+    let lastErrorStepIndex = -1;
+    let lastStepType = '';
     let sawActiveOrNewSteps = false;
     let emptyIdleTicks = 0;
     let consecutiveSettledIdleTicks = 0;
@@ -672,6 +681,9 @@ export class AntigravityServerAdapter implements AgySessionAdapter {
       const type = step.type ?? '';
       const status = step.status ?? '';
       const isTerminal = TERMINAL_STEP_STATUSES.has(status);
+      if (type) {
+        lastStepType = type;
+      }
 
       if (type === 'CORTEX_STEP_TYPE_USER_INPUT') {
         return;
@@ -686,6 +698,9 @@ export class AntigravityServerAdapter implements AgySessionAdapter {
             : isTerminal && typeof modResp === 'string'
               ? modResp
               : '';
+        if (text.length > 0 && stepIndex > lastErrorStepIndex) {
+          lastErrorText = undefined;
+        }
         const prevLen = emittedTextLen.get(stepIndex) ?? 0;
         if (text.length > prevLen) {
           const delta = text.slice(prevLen);
@@ -713,6 +728,9 @@ export class AntigravityServerAdapter implements AgySessionAdapter {
           finalizedTextSteps.add(stepIndex);
           const msg = step.notifyUser?.notificationContent ?? '';
           if (msg) {
+            if (stepIndex > lastErrorStepIndex) {
+              lastErrorText = undefined;
+            }
             const withNewline = msg.endsWith('\n') ? msg : `${msg}\n`;
             emitStdout(
               JSON.stringify({
@@ -733,8 +751,16 @@ export class AntigravityServerAdapter implements AgySessionAdapter {
             errObj?.details ||
             'Antigravity agent error step recorded';
           lastErrorText = errMsg;
+          lastErrorStepIndex = stepIndex;
           emitStderr(`[antigravity-server] ${errMsg}\n`);
         }
+      } else if (
+        type === 'CORTEX_STEP_TYPE_RUN_COMMAND' &&
+        isTerminal &&
+        step.runCommand?.exitCode === 0 &&
+        stepIndex > lastErrorStepIndex
+      ) {
+        lastErrorText = undefined;
       }
 
       if (status === 'CORTEX_STEP_STATUS_WAITING' && step.requestedInteraction && !approvedInteractions.has(stepIndex)) {
@@ -900,19 +926,21 @@ export class AntigravityServerAdapter implements AgySessionAdapter {
         const drainState = await drainSteps();
 
         // Keep polling while language_server reports IDLE between a backgrounded non-daemon
-        // tool (e.g. run_command exceeding WaitMsBeforeAsync) and its task_notification wakeup.
-        if (status === 'CASCADE_RUN_STATUS_IDLE' && !drainState.hasActiveStep) {
+        // tool (e.g. run_command exceeding WaitMsBeforeAsync), its SYSTEM_MESSAGE wakeup,
+        // or transient HTTP 503 retries before the planner emits its final response.
+        if (status === 'CASCADE_RUN_STATUS_IDLE' && !drainState.hasActiveStep && !drainState.hadStepProgress) {
           consecutiveSettledIdleTicks++;
         } else {
           consecutiveSettledIdleTicks = 0;
-          if (drainState.hasActiveStep) {
+          if (drainState.hasActiveStep || drainState.hadStepProgress) {
             sawActiveOrNewSteps = true;
           }
         }
 
+        const requiredSettledIdleTicks = TRANSIENT_IDLE_STEP_TYPES.has(lastStepType) ? 16 : 4;
         const readyToExitAfterActivity =
-          sawActiveOrNewSteps && consecutiveSettledIdleTicks >= 2;
-        const stalledWithNoActivity = !sawActiveOrNewSteps && emptyIdleTicks >= 6;
+          sawActiveOrNewSteps && consecutiveSettledIdleTicks >= requiredSettledIdleTicks;
+        const stalledWithNoActivity = !sawActiveOrNewSteps && emptyIdleTicks >= 8;
 
         if (status === 'CASCADE_RUN_STATUS_IDLE' && !drainState.hasActiveStep && (readyToExitAfterActivity || stalledWithNoActivity)) {
           // Final drain pass to capture any step completed right as status flipped to IDLE

@@ -133,7 +133,7 @@ python3 ~/.gemini/config/skills/gmail-apply/scripts/render_email_card.py preview
 ```
 Then use `browser_cdp.py` in an isolated tab:
 ```bash
-TAB_ID=$(python3 ~/.gemini/config/skills/browser-daemon/scripts/browser_cdp.py new-tab "file://$PWD/artifacts/email_preview.html" | awk '/Tab ID:/{print $3}')
+TAB_ID=$(python3 ~/.gemini/config/skills/browser-daemon/scripts/browser_cdp.py new "file://$PWD/artifacts/email_preview.html" | awk -F': ' '/Tab ID/{print $2}')
 python3 ~/.gemini/config/skills/browser-daemon/scripts/browser_cdp.py screenshot "$TAB_ID" --full-page --out artifacts/verification_fullpage.png
 python3 ~/.gemini/config/skills/browser-daemon/scripts/browser_cdp.py close "$TAB_ID"
 ```
@@ -172,7 +172,17 @@ echo "$SEND_OUT"
 4. Capture sent confirmation receipt evidence:
    - Parse returned message/thread ID if present, or verify via `gmail readonly search "in:sent to:<TO_EMAIL>" --max 3 --json`.
    - Save `artifacts/email_sent_receipt.json` (`draft_id`, `message_id`, `thread_id`, `to`, `cc`, `subject`, `sent_at`, `raw_output`).
-   - Render `artifacts/email_receipt.html` using `render_email_card.py receipt ...`, open in an isolated tab via `browser_cdp.py new-tab`, capture `artifacts/submission_receipt.png` (`--full-page`), and close that tab!
+   - Render `artifacts/email_receipt.html`, screenshot `artifacts/submission_receipt.png` in an isolated `browser_cdp.py` tab, and close ONLY that tab:
+     ```bash
+     python3 ~/.gemini/config/skills/gmail-apply/scripts/render_email_card.py receipt \
+       --draft-json artifacts/email_draft.json \
+       --receipt-json artifacts/email_sent_receipt.json \
+       --body-file artifacts/email_body.md \
+       --out artifacts/email_receipt.html
+     TAB_ID=$(python3 ~/.gemini/config/skills/browser-daemon/scripts/browser_cdp.py new "file://$PWD/artifacts/email_receipt.html" | awk -F': ' '/Tab ID/{print $2}')
+     python3 ~/.gemini/config/skills/browser-daemon/scripts/browser_cdp.py screenshot "$TAB_ID" --full-page --out artifacts/submission_receipt.png
+     python3 ~/.gemini/config/skills/browser-daemon/scripts/browser_cdp.py close "$TAB_ID"
+     ```
 5. Emit `[JOB_EVENT:<nonce>] [[JOB_COMPLETED_SUCCESSFULLY]]`.
 
 ---

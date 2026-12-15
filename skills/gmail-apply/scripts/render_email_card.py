@@ -126,15 +126,25 @@ def render_card(mode: str, meta: dict, body_md: str, company: str, role: str) ->
 def main() -> int:
     parser = argparse.ArgumentParser(description="Render HTML email card for CDP verification screenshot")
     parser.add_argument("mode", choices=["preview", "receipt"], help="Card rendering mode")
-    parser.add_argument("--draft-json", required=True, help="JSON file with to/cc/subject/draft_id/attachment")
+    parser.add_argument("--draft-json", default=None, help="JSON file with to/cc/subject/draft_id/attachment")
+    parser.add_argument("--receipt-json", default=None, help="Sent receipt JSON file (optional; overlaid on draft metadata)")
     parser.add_argument("--body-file", required=True, help="UTF-8 Markdown email body file")
     parser.add_argument("--company", default="", help="Company name")
     parser.add_argument("--role", default="", help="Role title")
     parser.add_argument("--out", required=True, help="Output HTML file path")
     args = parser.parse_args()
 
-    with open(args.draft_json, "r", encoding="utf-8") as fh:
-        meta = json.load(fh)
+    if not args.draft_json and not args.receipt_json:
+        parser.error("at least one of --draft-json or --receipt-json is required")
+
+    meta: dict = {}
+    if args.draft_json:
+        with open(args.draft_json, "r", encoding="utf-8") as fh:
+            meta.update(json.load(fh))
+    if args.receipt_json:
+        with open(args.receipt_json, "r", encoding="utf-8") as fh:
+            meta.update(json.load(fh))
+
     with open(args.body_file, "r", encoding="utf-8") as fh:
         body_md = fh.read()
 

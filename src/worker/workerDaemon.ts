@@ -338,6 +338,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
       );
 
       this.workspaceManager.cleanupWorkspace(completingJob.job_uuid);
+      await this.cleanupJobBrowserTabs(completingJob, paths, true);
       this.archiveRetryAlertedJobs.delete(completingJob.job_uuid);
       this.triggerRemoteSyncHook('completed');
 
@@ -1817,7 +1818,8 @@ export class WorkerDaemon implements SolverWorkerBridge {
           `2. Request send permission via \`ask_custom_permission\` with Grant \`gmail.send({"id":"*"})\`.`,
           `3. Execute \`gmail mutate send-draft <DRAFT_ID>\` and inspect exit status + output.`,
           `4. If sending fails due to missing Gmail authentication, invalid recipient, or hard policy/bounce error, DO NOT fake completion — emit [JOB_EVENT:${session.sessionNonce}] [[JOB_AWAITING_INPUT: <exact Gmail error or recipient blocker>]] immediately.`,
-          `5. Confirm sent message in Gmail via \`gmail readonly search "in:sent to:<TO_EMAIL>" --max 3 --json\`, save artifacts/email_sent_receipt.json, render artifacts/email_receipt.html via \`python3 ~/.gemini/config/skills/gmail-apply/scripts/render_email_card.py receipt ...\`, capture artifacts/submission_receipt.png in an isolated browser_cdp.py tab, and close ONLY that tab.`,
+          `5. Confirm sent message in Gmail via \`gmail readonly search "in:sent to:<TO_EMAIL>" --max 3 --json\`, save artifacts/email_sent_receipt.json, then render & capture the receipt in one clean command:`,
+          `   \`python3 ~/.gemini/config/skills/gmail-apply/scripts/render_email_card.py receipt --draft-json artifacts/email_draft.json --receipt-json artifacts/email_sent_receipt.json --body-file artifacts/email_body.md --out artifacts/email_receipt.html && TAB_ID=$(python3 ~/.gemini/config/skills/browser-daemon/scripts/browser_cdp.py new "file://$PWD/artifacts/email_receipt.html" | awk -F': ' '/Tab ID/{print $2}') && python3 ~/.gemini/config/skills/browser-daemon/scripts/browser_cdp.py screenshot "$TAB_ID" --full-page --out artifacts/submission_receipt.png && python3 ~/.gemini/config/skills/browser-daemon/scripts/browser_cdp.py close "$TAB_ID"\``,
           `6. Verify artifacts/submission_receipt.png exists on disk, then output:`,
           `[JOB_EVENT:${session.sessionNonce}] [[JOB_COMPLETED_SUCCESSFULLY]]`,
           ``,
@@ -1825,9 +1827,9 @@ export class WorkerDaemon implements SolverWorkerBridge {
       : [
           `[AUTHORIZATION GRANTED]`,
           `A human administrator has authorized final submission (token: APPROVE_SUBMISSION:${submitToken}).`,
-          `Follow these exact steps cleanly without hanging:`,
+          `Follow these exact steps cleanly without repeating already-completed pre-checkpoint field checks:`,
           `1. Check active CDP tabs (browser_cdp.py list). If your prepared tab disappeared BEFORE you clicked Submit, DO NOT spend submit budget re-filling the entire form — emit [JOB_EVENT:${session.sessionNonce}] [[JOB_AWAITING_INPUT: Prepared browser tab closed before final submit click]] immediately.`,
-          `2. Click final Submit once and inspect the page response.`,
+          `2. Click final Submit ONCE cleanly (avoid trapping a synchronous Runtime.evaluate across full-page form unload/reload; trigger submit then wait briefly and poll \`readyState\` / URL / confirmation text).`,
           `3. If clicking Submit triggers an email OTP / 8-character Security Code (such as Greenhouse email verification) or a mandatory post-click validation blocker rather than confirming submission, DO NOT close the browser tab and DO NOT emit completion — emit [JOB_EVENT:${session.sessionNonce}] [[JOB_AWAITING_INPUT: <exact prompt including email/code needed>]] immediately so an operator can reply with the code in the live tab.`,
           ...(hasHybridEmailTarget && this.config.skills.emailEnabled
             ? [
@@ -1989,6 +1991,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
         },
       });
       this.workspaceManager.cleanupWorkspace(jobUuid);
+      await this.cleanupJobBrowserTabs(current, this.workspaceManager.getWorkspacePaths(jobUuid), true);
     }
   }
 
@@ -2002,6 +2005,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
     if (job) {
       await this.archiveAbortedEvidence(job, reason);
       this.workspaceManager.cleanupWorkspace(jobUuid);
+      await this.cleanupJobBrowserTabs(job, this.workspaceManager.getWorkspacePaths(jobUuid), true);
     }
   }
 
@@ -2082,6 +2086,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
     }
 
     this.uncertainRemindersSentAt.set(job.job_uuid, Date.now());
+    await this.cleanupJobBrowserTabs(job, this.workspaceManager.getWorkspacePaths(job.job_uuid), false);
     const card = formatUncertainSubmissionCard(
       job.job_uuid,
       job.company_name,
@@ -2138,6 +2143,7 @@ export class WorkerDaemon implements SolverWorkerBridge {
       if (updated.status === CanonicalState.ABORTED) {
         await this.archiveAbortedEvidence(updated, reason);
         this.workspaceManager.cleanupWorkspace(job.job_uuid);
+        await this.cleanupJobBrowserTabs(updated, wsPaths, true);
         this.triggerRemoteSyncHook('aborted');
       }
 
@@ -2184,11 +2190,56 @@ export class WorkerDaemon implements SolverWorkerBridge {
       if (updated.status === CanonicalState.ABORTED) {
         await this.archiveAbortedEvidence(updated, 'Active session timeout exhausted retries');
         this.workspaceManager.cleanupWorkspace(job.job_uuid);
+        await this.cleanupJobBrowserTabs(updated, wsPaths, true);
       }
     } catch (err) {
       if (!(err instanceof ConflictError || err instanceof StaleLeaseError)) {
         console.error(`[worker] handleSessionTimeout failed for ${job.job_uuid}:`, err);
       }
+    }
+  }
+
+  private async cleanupJobBrowserTabs(
+    job: QueueJobRecord,
+    paths: WorkspacePaths,
+    includeApplicationUrl: boolean
+  ): Promise<void> {
+    const endpoint = this.config.skills.browserCdpEndpoint?.trim();
+    if (!endpoint || !/^https?:\/\//i.test(endpoint)) {
+      return;
+    }
+    const baseUrl = endpoint.replace(/\/+$/, '');
+    const wsFilePrefix = `file://${path.resolve(paths.workspaceDir)}`;
+    const appPrefix =
+      includeApplicationUrl && job.application_url && /^https?:\/\//i.test(job.application_url)
+        ? job.application_url.split(/[?#]/)[0].replace(/\/+$/, '')
+        : '';
+    // Google Forms redirect /viewform -> /formResponse or /u/0/d/e/<formId>/..., so match form ID when present
+    const gformIdMatch = appPrefix.match(/\/forms\/(?:u\/\d+\/)?d\/(?:e\/)?([^/]+)/i);
+    const gformId = gformIdMatch?.[1] ?? '';
+
+    try {
+      const res = await fetch(`${baseUrl}/json/list`, { signal: AbortSignal.timeout(1500) });
+      if (!res.ok) return;
+      const targets = (await res.json()) as Array<{ id?: string; type?: string; url?: string }>;
+      if (!Array.isArray(targets)) return;
+
+      for (const target of targets) {
+        if (!target?.id || target.type !== 'page' || !target.url) continue;
+        const targetUrlClean = target.url.split(/[?#]/)[0].replace(/\/+$/, '');
+        const matchesWorkspace = target.url.startsWith(wsFilePrefix);
+        const matchesApp =
+          Boolean(appPrefix) &&
+          (targetUrlClean.startsWith(appPrefix) ||
+            (Boolean(gformId) && target.url.includes(gformId)));
+        if (matchesWorkspace || matchesApp) {
+          await fetch(`${baseUrl}/json/close/${encodeURIComponent(target.id)}`, {
+            signal: AbortSignal.timeout(1000),
+          }).catch(() => {});
+        }
+      }
+    } catch {
+      // Best-effort cleanup when browser-daemon is offline or mocked in tests
     }
   }
 

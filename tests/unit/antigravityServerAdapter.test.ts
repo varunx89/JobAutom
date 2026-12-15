@@ -488,3 +488,77 @@ test('AntigravityServerAdapter: does NOT exit prematurely on transient IDLE whil
   assert.equal(code, 0);
   assert.ok(texts.join('').includes('[[JOB_COMPLETED_SUCCESSFULLY]]'));
 });
+
+test('AntigravityServerAdapter: waits through IDLE wakeup gap after SYSTEM_MESSAGE and clears transient ERROR_MESSAGE after recovery', async (t) => {
+  const mock = createMockLanguageServer();
+  await new Promise<void>((resolve) => mock.server.listen(0, '127.0.0.1', resolve));
+  const port = (mock.server.address() as any).port;
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'jobautom-srv-sysmsg-gap-'));
+
+  t.after(async () => {
+    await new Promise<void>((resolve) => mock.server.close(() => resolve()));
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  });
+
+  const adapter = new AntigravityServerAdapter({
+    serverAddress: `127.0.0.1:${port}`,
+    csrfToken: 'csrf-test-token',
+    pollIntervalMs: 40,
+  });
+  const promptPath = path.join(tmpWs, 'prompt.md');
+  fs.writeFileSync(promptPath, 'Complete submission after task notification');
+
+  let exitFiredEarly = false;
+  mock.setOnSendMessage((_cid, _body, state) => {
+    // Transient HTTP 503 error + SYSTEM_MESSAGE wakeup followed by brief IDLE before planner continues
+    state.status = 'CASCADE_RUN_STATUS_IDLE';
+    state.steps.push(
+      {
+        type: 'CORTEX_STEP_TYPE_ERROR_MESSAGE',
+        status: 'CORTEX_STEP_STATUS_DONE',
+        errorMessage: { error: { shortError: 'API error (attempt 1): HTTP 503 No capacity' } },
+      },
+      {
+        type: 'CORTEX_STEP_TYPE_SYSTEM_MESSAGE',
+        status: 'CORTEX_STEP_STATUS_DONE',
+        systemMessage: { message: 'Task completed with exit code 0' },
+      }
+    );
+
+    // Wake up 260ms (~6.5 polls) later with final planner completion
+    setTimeout(() => {
+      state.steps.push({
+        type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+        status: 'CORTEX_STEP_STATUS_DONE',
+        plannerResponse: { response: '[JOB_EVENT:nonce] [[JOB_COMPLETED_SUCCESSFULLY]]\n' },
+      });
+    }, 260);
+  });
+
+  const inst = await adapter.spawnSession({
+    executablePath: 'unused',
+    workspaceDir: tmpWs,
+    modelTier: 'inherit',
+    promptFilePath: promptPath,
+    sessionTimeoutSec: 30,
+  });
+
+  const stdoutChunks: string[] = [];
+  inst.events.on('stdout', (buf: Buffer) => {
+    stdoutChunks.push(buf.toString('utf8'));
+  });
+
+  setTimeout(() => {
+    if (!inst.isAlive) exitFiredEarly = true;
+  }, 180);
+
+  const code = await new Promise<number | null>((resolve) => {
+    inst.events.once('exit', (exitCode) => resolve(exitCode));
+  });
+
+  const combined = stdoutChunks.join('');
+  assert.equal(exitFiredEarly, false, 'Must wait for scheduler wakeup after SYSTEM_MESSAGE');
+  assert.equal(code, 0, 'Transient ERROR_MESSAGE cleared by subsequent PLANNER_RESPONSE should exit 0');
+  assert.ok(combined.includes('[[JOB_COMPLETED_SUCCESSFULLY]]'));
+  assert.ok(combined.includes('"status":"OK"'));
+});
